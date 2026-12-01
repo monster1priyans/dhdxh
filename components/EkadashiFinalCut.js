@@ -513,13 +513,14 @@ async function playTimeline(o) {
   await prepare(from);
   await prepare(from + 1);
   if (mus) { try { mus.a.currentTime = 0; await mus.a.play(); } catch {} }
-  const t0 = performance.now();
+  const runT0 = performance.now();
+  let t0 = runT0;
   const tStart = parts[from] ? parts[from].start : 0;
 
   const draw = (t) => {
     g.globalAlpha = 1; g.fillStyle = "#000"; g.fillRect(0, 0, W, H);
     let subTxt = "", subA = 0;
-    for (let i = from; i < parts.length; i++) {
+    for (let i = 0; i < parts.length; i++) {
       const p = parts[i];
       if (p.start > t) break;
       if (t >= p.start + p.len) continue;
@@ -543,7 +544,7 @@ async function playTimeline(o) {
     g.globalAlpha = 1;
     if (subTxt) drawSubtitle(g, subTxt, W, H, subA);
     if (mus) {
-      const fin = clamp((t - tStart) / 1.5, 0, 1), fout = clamp((total - t) / 2.5, 0, 1);
+      const fin = clamp((performance.now() - runT0) / 1500, 0, 1), fout = clamp((total - t) / 2.5, 0, 1);
       mus.g.gain.setTargetAtTime(musicVol * Math.min(fin, fout), ctx.currentTime, 0.05);
     }
   };
@@ -562,9 +563,31 @@ async function playTimeline(o) {
     };
     stopTick = makeTicker(() => {
       if (ctl.stopped) return end("stopped");
+      if (ctl.seekBy) {
+        // jump the timeline clock; clips already loaded move to the new spot, others load as needed
+        const cur = tStart + (performance.now() - t0) / 1000;
+        const target = clamp(cur + ctl.seekBy, 0, Math.max(0, total - 0.1));
+        ctl.seekBy = 0;
+        t0 = performance.now() - (target - tStart) * 1000;
+        pool.forEach((s) => {
+          try { s.v.pause(); } catch {}
+          s.started = false;
+          s.gain.gain.cancelScheduledValues(ctx.currentTime);
+          s.gain.gain.setValueAtTime(0, ctx.currentTime);
+        });
+        parts.forEach((p, i) => {
+          if (p.kind !== "clip" || p.start > target || target >= p.start + p.len) return;
+          const s = slot(i);
+          if (s.part === i) { try { s.v.currentTime = p.clip.trimIn + (target - p.start); } catch {} }
+        });
+        if (mus && isFinite(mus.a.duration) && mus.a.duration > 0) {
+          const d = mus.a.duration;
+          try { mus.a.currentTime = (((target - tStart) % d) + d) % d; } catch {}
+        }
+      }
       const t = tStart + (performance.now() - t0) / 1000;
       if (t >= total) { draw(total); return end("done"); }
-      for (let i = from; i < parts.length; i++) {
+      for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
         if (p.start > t) break;
         const pend = p.start + p.len;
@@ -670,6 +693,22 @@ function Range({ id, label, value, min, max, step, onChange, fmt }) {
   );
 }
 
+const SKIPS = [
+  [-10, "−10s", "Back 10 seconds"],
+  [-5, "−5s", "Back 5 seconds"],
+  [5, "+5s", "Forward 5 seconds"],
+  [10, "+10s", "Forward 10 seconds"],
+];
+function Skips({ label, onSkip }) {
+  return (
+    <div className="fc-skip" role="group" aria-label={label}>
+      {SKIPS.map(([d, l, a]) => (
+        <button key={d} className="fc-btn" aria-label={a} onClick={() => onSkip(d)}>{l}</button>
+      ))}
+    </div>
+  );
+}
+
 /** Live time readout that re-renders only itself while a preview/export runs. */
 function RunClock({ infoRef, running }) {
   const [, force] = useState(0);
@@ -678,8 +717,8 @@ function RunClock({ infoRef, running }) {
     const i = setInterval(() => force((n) => n + 1), 250);
     return () => clearInterval(i);
   }, [running]);
-  const { t = 0, total = 0, start = 0 } = infoRef.current || {};
-  const pct = total > start ? clamp(((t - start) / (total - start)) * 100, 0, 100) : 0;
+  const { t = 0, total = 0 } = infoRef.current || {};
+  const pct = total > 0 ? clamp((t / total) * 100, 0, 100) : 0;
   return (
     <>
       <span className="fc-time">{fmtClock(t)} / {fmtClock(total)}{running && total > t ? ` · ${fmtClock(total - t)} left` : ""}</span>
@@ -870,6 +909,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const fileRef = useRef(null);
   const musicRef = useRef(null);
   const thumbApi = useRef(null);
+  const resultRef = useRef(null);
   const clipsRef = useRef(clips);
   clipsRef.current = clips;
   const editsRef = useRef(null);
@@ -1066,7 +1106,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
       if (!mime || !canvas.captureStream) { setMsg({ kind: "err", text: "This browser can't record video. Open the studio in Chrome on a computer or an Android phone." }); return; }
     }
     if (monitorRef.current && fromPart > 0) monitorRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
-    const ctl = { stopped: false };
+    const ctl = { stopped: false, seekBy: 0 };
     ctlRef.current = ctl;
     setMsg(null);
     const start = tl.parts[fromPart] ? tl.parts[fromPart].start : 0;
@@ -1121,6 +1161,12 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     }
   }
   function stopRun() { if (ctlRef.current) ctlRef.current.stopped = true; }
+  function seekRun(d) { if (ctlRef.current && run && run.kind === "preview") ctlRef.current.seekBy += d; }
+  function skipResult(d) {
+    const v = resultRef.current;
+    if (!v) return;
+    v.currentTime = clamp(v.currentTime + d, 0, isFinite(v.duration) ? v.duration : Infinity);
+  }
 
   // still frame in the monitor while nothing is playing
   useEffect(() => {
@@ -1389,6 +1435,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
           {!run && <button className="fc-btn" onClick={() => startRun("preview")} disabled={!timeline.length}><Play size={13} /> Preview</button>}
           {!run && <button className="fc-btn gold" onClick={() => startRun("export")} disabled={!timeline.length}><Film size={14} /> Export video</button>}
           {run && <button className="fc-btn danger" onClick={stopRun}><Square size={12} /> Stop {run.kind === "export" ? "export" : "preview"}</button>}
+          {run && run.kind === "preview" && <Skips label="Skip in the preview" onSkip={seekRun} />}
           {run && <RunClock infoRef={runInfo} running={!!run} />}
         </div>
         {run && run.kind === "export" && <p className="fc-note"><b>Recording…</b> The sound is recorded into the file, not played aloud. Export plays the video once in real time, so a {fmtClock(tl.total)} video takes about {Math.max(1, Math.round(tl.total / 60))} minute{tl.total >= 90 ? "s" : ""}. Keep this screen open and in front until it finishes.</p>}
@@ -1396,7 +1443,8 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
         {msg && <p className={msg.kind === "err" ? "err" : "fc-ok"}>{msg.text}</p>}
         {result && (
           <div className="fc-result">
-            <video src={result.url} controls playsInline />
+            <video ref={resultRef} src={result.url} controls playsInline />
+            <Skips label="Skip in your video" onSkip={skipResult} />
             <span className="fc-result-meta">{result.label} · {fmtClock(result.dur)} · {fmtMB(result.size)} · .{result.ext}{result.ext === "webm" ? " (YouTube accepts WebM)" : ""}</span>
             <div className="fc-ed-row">
               <button className="fc-btn gold" onClick={saveVideo}><Download size={14} /> Save video (.{result.ext})</button>
@@ -1538,6 +1586,8 @@ const FC_CSS = `
 .fc-monitor canvas{display:block; width:100%; height:100%;}
 .fc-monitor.portrait{max-width:320px;}
 .fc-runrow{display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:12px;}
+.fc-skip{display:flex; flex-wrap:wrap; gap:6px;}
+.fc-skip .fc-btn{min-width:58px; justify-content:center; font-variant-numeric:tabular-nums; font-weight:600;}
 .fc-time{font-size:13px; color:var(--gold-soft); font-variant-numeric:tabular-nums; margin-left:auto;}
 .fc-prog{flex-basis:100%; height:6px; border-radius:4px; background:rgba(255,255,255,.08); overflow:hidden;}
 .fc-prog span{display:block; height:100%; background:linear-gradient(90deg,#F3D07E,#E6AE37); transition:width .25s linear;}
