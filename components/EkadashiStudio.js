@@ -5,6 +5,9 @@ import {
   Copy, Check, Download, Sparkles, ChevronDown, Search, RefreshCw,
   Loader2, Film, ScrollText, Clapperboard, X, Users, Mic, Youtube, PlayCircle
 } from "./ekadashi-icons";
+import FinalCut from "./EkadashiFinalCut";
+import { callClaude } from "./ekadashi-ai";
+import { saveFile } from "./ekadashi-save";
 
 /* ================================================================== */
 /*  Ekadashi data — 24 of the year + 2 Adhik-maas                      */
@@ -62,32 +65,6 @@ function monthLabel(iso) { const { y, m } = ymd(iso); return `${MON_FULL[m - 1]}
 function todayISO() { return new Date().toISOString().slice(0, 10); }
 function sortedEkadashis() { return EKADASHIS.filter((e) => !e.adhik).slice().sort((a, b) => (a.date < b.date ? -1 : 1)); }
 function nextEkadashi() { const t = todayISO(); const r = sortedEkadashis(); return r.find((e) => e.date >= t) || r[0]; }
-
-/* ================================================================== */
-/*  Claude API helper — routes through the server so the key stays      */
-/*  server-side (env ANTHROPIC_API_KEY) or is supplied per-browser.     */
-/* ================================================================== */
-async function callClaude(system, user) {
-  let lastErr;
-  for (let attempt = 0; attempt <= 2; attempt++) {
-    try {
-      const res = await fetch("/api/ekadashi", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ system, user }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || "API " + res.status);
-      const text = (data.text || "").trim();
-      if (!text) throw new Error("empty reply");
-      return text;
-    } catch (e) {
-      lastErr = e;
-      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
-    }
-  }
-  throw lastErr;
-}
 
 /* ---- robust labeled-block parsing (no JSON: survives truncation, needs no escaping) ---- */
 const SCENE_KEYS = { TYPE: "type", SENSITIVE: "sensitive", TITLE: "title", SCENE: "scene", CAMERA: "camera", EMOTION: "emotion", SPEAKER: "speaker", LISTENER: "listener", AUDIO: "audio", HINDI: "hindi", ENGLISH: "english" };
@@ -291,10 +268,7 @@ function srt(board, clip, key) {
   return board.map((s, i) => `${i + 1}\n${fmtSrt(i * clip)} --> ${fmtSrt((i + 1) * clip)}\n${(key === "hi" ? s.hindi : s.english) || ""}\n`).join("\n");
 }
 function downloadText(name, text) {
-  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
+  saveFile(name, text).catch((e) => console.warn(e));
 }
 
 // Persists across sessions: uses the Claude artifact store when present, else falls back to browser storage (standalone).
@@ -481,6 +455,7 @@ export default function EkadashiStudio() {
   const [sbView, setSbView] = useState("combined");
   const [loaded, setLoaded] = useState(false);
   const [ytMeta, setYtMeta] = useState(null);
+  const [mode, setMode] = useState("write");
 
   // process
   const [loading, setLoading] = useState(false);
@@ -512,6 +487,7 @@ export default function EkadashiStudio() {
           if (d.activeLang) setActiveLang(d.activeLang);
           if (d.dubLang) setDubLang(d.dubLang);
           if (d.sbView) setSbView(d.sbView);
+          if (d.mode === "write" || d.mode === "cut") setMode(d.mode);
           if (d.engine) setEngine(d.engine);
           if (d.narratorVoice) setNarratorVoice(d.narratorVoice);
           if (d.style) setStyle(d.style);
@@ -531,11 +507,11 @@ export default function EkadashiStudio() {
       store.set(SAVE_KEY, JSON.stringify({
         ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
         activeLang, dubLang, sbView, engine, narratorVoice, style, neg,
-        genEkEn: genEk ? genEk.en : null, genCtx,
+        genEkEn: genEk ? genEk.en : null, genCtx, mode,
       }));
     }, 400);
     return () => clearTimeout(t);
-  }, [loaded, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx]);
+  }, [loaded, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode]);
 
   const liveCfg = () => ({ clip, engine, style, neg, narratorVoice, ek: genEk });
 
@@ -662,9 +638,24 @@ export default function EkadashiStudio() {
         <div className="mark" aria-hidden="true"><LotusMark /></div>
         <h1 className="title">Ekadashi Studio</h1>
         <div className="title-hi">एकादशी स्टूडियो</div>
-        <p className="tagline">Story → character sheet → Omni Flash video prompts → dub script → YouTube — one pipeline</p>
+        <p className="tagline">Story → character sheet → Omni Flash video prompts → final cut → YouTube — one pipeline</p>
       </header>
 
+      <nav className="modes" aria-label="Steps">
+        <button className={"mode" + (mode === "write" ? " on" : "")} aria-pressed={mode === "write"} onClick={() => setMode("write")}><b>1</b> Story &amp; scenes</button>
+        <button className={"mode" + (mode === "cut" ? " on" : "")} aria-pressed={mode === "cut"} onClick={() => setMode("cut")}><b>2</b> Final cut &amp; upload</button>
+      </nav>
+
+      <div hidden={mode !== "cut"}>
+        <FinalCut
+          board={board}
+          ek={genEk || ek}
+          ytMeta={ytMeta}
+          promptFor={(n) => (board[n - 1] ? buildPrompt(board[n - 1], n, cfg, characters) : "")}
+        />
+      </div>
+
+      <div hidden={mode !== "write"}>
       <section className="console" aria-label="Controls">
         <div className="field">
           <label className="lbl">Ekadashi</label>
@@ -884,7 +875,14 @@ export default function EkadashiStudio() {
             )}
           </section>
         )}
+
+        {board.length > 0 && (
+          <button className="to-cut" onClick={() => { setMode("cut"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+            <Film size={17} /> Clips ready? Go to the final cut — order, edit and export
+          </button>
+        )}
       </main>
+      </div>
 
       <footer className="foot">
         <p className="foot-saved">✓ Saved automatically on this device — your last kit reloads when you reopen. <button className="foot-clear" onClick={clearSaved}>Clear saved</button></p>
@@ -956,6 +954,13 @@ const CSS = `
 @keyframes flick{0%,100%{opacity:.75;} 50%{opacity:1;}}
 
 .masthead{max-width:820px; margin:0 auto 22px; text-align:center; position:relative;}
+.modes{max-width:820px; margin:0 auto 18px; display:grid; grid-template-columns:1fr 1fr; gap:6px; background:rgba(21,13,40,.55); padding:5px; border-radius:14px; border:1px solid rgba(230,174,55,.16); position:relative;}
+.mode{min-height:48px; border:none; background:transparent; color:#CFC2A6; border-radius:10px; font-size:14.5px; font-weight:500; display:flex; align-items:center; justify-content:center; gap:9px; padding:6px 8px; transition:background .2s, color .2s;}
+.mode:hover{color:#F1E7CE;}
+.mode b{font-family:var(--f-display); font-weight:400; font-size:12.5px; width:23px; height:23px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; border:1px solid currentColor; flex:none;}
+.mode.on{background:linear-gradient(180deg,#E6AE37,#C98A1B); color:#2A1B08; font-weight:600; box-shadow:0 6px 18px -8px rgba(230,174,55,.7);}
+.to-cut{width:100%; min-height:52px; border:1px solid rgba(230,174,55,.45); background:rgba(230,174,55,.1); color:var(--gold-soft); border-radius:14px; display:flex; align-items:center; justify-content:center; gap:9px; font-size:15px; font-weight:600; padding:8px 14px; transition:background .18s;}
+.to-cut:hover{background:rgba(230,174,55,.18);}
 .mark{display:flex; justify-content:center; margin-bottom:6px;}
 .title{font-family:var(--f-display); font-size:clamp(30px,7vw,46px); letter-spacing:.5px; margin:0;
   background:linear-gradient(180deg,#FBE8B8,#E6AE37 55%,#C98A1B); -webkit-background-clip:text; background-clip:text; color:transparent;}

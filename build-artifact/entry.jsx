@@ -1,6 +1,6 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
-import EkadashiStudio from "./EkadashiStudio.js";
+import EkadashiStudio from "../components/EkadashiStudio.js";
 
 const boot = document.getElementById("boot");
 if (boot) boot.remove();
