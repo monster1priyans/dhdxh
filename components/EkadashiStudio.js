@@ -163,17 +163,83 @@ function charLines(chars) {
   return chars.map((c) => `${c.name} — ${c.desc}`).join("\n");
 }
 
-function scenePrompt(ek, clip, total, start, end, ctx, chars) {
+const BEATS_SYS = "You are a story editor who breaks Hindu Puranic kathas into shot-by-shot beats for short devotional films.";
+
+function beatsPrompt(ek, total, story) {
+  return `Break the ${ek.en} Ekadashi katha below into exactly ${total} consecutive beats, one for each scene of a short devotional video, in story order.
+
+STORY:
+"""${story}"""
+
+Rules:
+- Cover the WHOLE story evenly: the opening frame (who tells the katha to whom), every key event, the vrat itself, and the phala-shruti (fruits of the fast) at the end.
+- Every beat is a NEW moment that moves the story on. Never show the same event, place or spoken line twice.
+- If the story has fewer events than beats, add distinct in-between moments (an establishing view of a place, a journey, a reaction, a prayer, the ritual being done) instead of repeating.
+- Each beat is one short sentence, under 20 words, naming who is on screen.
+
+Format: exactly ${total} numbered lines and nothing else:
+1. ...
+2. ...`;
+}
+
+/** "12. beat" lines -> array of `total` beats; [] when too few came back to be useful. */
+function parseBeats(text, total) {
+  const out = new Array(total).fill("");
+  for (const line of String(text).split("\n")) {
+    const m = line.match(/^\s*(?:beat\s*|scene\s*)?(\d{1,3})\s*[.):\-–]\s*(.+?)\s*$/i);
+    if (!m) continue;
+    const n = parseInt(m[1], 10);
+    if (n >= 1 && n <= total && !out[n - 1]) out[n - 1] = m[2];
+  }
+  return out.filter(Boolean).length >= Math.ceil(total / 2) ? out : [];
+}
+
+/* ---- repeat detection (same spoken line, or nearly the same words) ---- */
+const PUNCT = /[\u0964\u0965.,!?;:'"“”‘’()\-–—…]+/g;
+const lineKey = (t) => (t || "").toLowerCase().replace(PUNCT, "").replace(/\s+/g, "");
+function wordSet(t) { return new Set((t || "").toLowerCase().replace(PUNCT, " ").split(/\s+/).filter((w) => w.length > 1)); }
+function similar(a, b) {
+  if (!a || !b) return false;
+  if (lineKey(a) === lineKey(b)) return true;
+  const A = wordSet(a), B = wordSet(b);
+  if (A.size < 4 || B.size < 4) return false;
+  let inter = 0;
+  A.forEach((w) => { if (B.has(w)) inter++; });
+  return inter / (A.size + B.size - inter) >= 0.7;
+}
+/** For each scene: the number of an earlier scene whose line it repeats, or 0. */
+function findRepeats(board) {
+  return board.map((s, i) => {
+    for (let j = 0; j < i; j++) {
+      if (similar(s.hindi, board[j].hindi) || similar(s.english, board[j].english)) return j + 1;
+    }
+    return 0;
+  });
+}
+
+function scenePrompt(ek, clip, total, start, end, story, chars, beats, prev, retry) {
   const count = end - start + 1;
+  const plan = beats && beats.length
+    ? Array.from({ length: count }, (_, k) => `Scene ${start + k}: ${beats[start + k - 1] || "the next moment of the story, right after the scene before"}`).join("\n")
+    : "";
+  const last = prev.slice(-3);
+  const recent = last.map((s, k) => `Scene ${prev.length - last.length + k + 1}: ${s.title} — ${s.scene} — "${s.hindi}"`).join("\n");
+  const earlier = prev.slice(0, -3).map((s, k) => `${k + 1}. ${s.title}`).join("; ");
   return `Storyboard a devotional video (each clip ${clip}s) telling the ${ek.en} Ekadashi katha, in premium 3D-animated-film style.
 
 STORY (reference):
-"""${ctx}"""
+"""${story}"""
 
 CHARACTERS (use these exact ALL-CAPS names, keep them consistent):
 ${chars}
 
-Write scenes ${start} to ${end} (${count} scene${count > 1 ? "s" : ""}) of ${total} total, in order, continuing the arc.
+${plan
+    ? `Write scenes ${start} to ${end} of ${total}. WHAT EACH SCENE SHOWS (one beat per scene, follow it exactly):\n${plan}`
+    : `Write scenes ${start} to ${end} (${count} scene${count > 1 ? "s" : ""}) of ${total} total, in order, continuing the arc. Pace the story so scene ${total} reaches its end.`}
+
+${recent ? `ALREADY WRITTEN — the scenes just before (continue right after them):\n${recent}` : "This is the very start of the video."}${earlier ? `\nEarlier scenes (already shown): ${earlier}` : ""}
+
+Every scene must show a NEW moment with a NEW spoken line. Never reuse an event, wording or Hindi line from an earlier scene.${retry ? "\nYour last answer repeated earlier scenes. Write moments that have not been shown yet." : ""}
 
 Format — plain text, NO JSON. Output ${count} block${count > 1 ? "s" : ""}, separated by a line containing only ---. Each block has these labels, each on ONE line, in this exact order:
 TYPE: narration OR dialogue (dialogue only if a character speaks aloud)
@@ -467,6 +533,8 @@ export default function EkadashiStudio() {
   // generation memory (for resume / continue)
   const [genEk, setGenEk] = useState(ek);
   const [genCtx, setGenCtx] = useState("");
+  const [beats, setBeats] = useState([]);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
 
   // restore last session on open
   useEffect(() => {
@@ -494,6 +562,7 @@ export default function EkadashiStudio() {
           if (d.neg) setNeg(d.neg);
           if (d.genEkEn) { const g = EKADASHIS.find((e) => e.en === d.genEkEn); if (g) setGenEk(g); }
           if (typeof d.genCtx === "string") setGenCtx(d.genCtx);
+          if (Array.isArray(d.beats)) setBeats(d.beats);
         } catch {}
       }
       setLoaded(true);
@@ -507,11 +576,11 @@ export default function EkadashiStudio() {
       store.set(SAVE_KEY, JSON.stringify({
         ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
         activeLang, dubLang, sbView, engine, narratorVoice, style, neg,
-        genEkEn: genEk ? genEk.en : null, genCtx, mode,
+        genEkEn: genEk ? genEk.en : null, genCtx, mode, beats,
       }));
     }, 400);
     return () => clearTimeout(t);
-  }, [loaded, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode]);
+  }, [loaded, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode, beats]);
 
   const liveCfg = () => ({ clip, engine, style, neg, narratorVoice, ek: genEk });
 
@@ -522,16 +591,18 @@ export default function EkadashiStudio() {
     return (p1.trim() + "\n\n" + p2.trim()).trim();
   }
 
-  async function runBoard(fromN, total, ctx, chars, cfg) {
+  async function runBoard(fromN, total, story, chars, cfg, plan, prev) {
     const BATCH = 3;
     let start = fromN;
+    const done = prev.slice(0, fromN - 1);
+    let retry = false;
     while (start <= total) {
       const want = Math.min(BATCH, total - start + 1);
       const end = start + want - 1;
       setStatus(`Storyboarding scene ${start}${end > start ? "–" + end : ""} of ${total}…`);
       let got;
       try {
-        const raw = await callClaude(SCENE_SYS, scenePrompt(cfg.ek, cfg.clip, total, start, end, ctx, charLines(chars)));
+        const raw = await callClaude(SCENE_SYS, scenePrompt(cfg.ek, cfg.clip, total, start, end, story, charLines(chars), plan, done, retry));
         got = parseScenes(raw).slice(0, want);
       } catch (e) {
         setError(`Storyboard paused at scene ${start} (${e.message}). Tap resume to continue.`);
@@ -541,8 +612,15 @@ export default function EkadashiStudio() {
         setError(`Storyboard paused at scene ${start} (couldn't read the reply). Tap resume to continue.`);
         setResumeFrom(start); return false;
       }
-      setBoard((b) => [...b, ...got]);
-      start += got.length; // advance only by what actually completed — truncation self-heals
+      // keep scenes up to the first one that repeats an earlier line; if the very first repeats, ask once more
+      let k = 0;
+      while (k < got.length && ![...done, ...got.slice(0, k)].some((d) => similar(got[k].hindi, d.hindi))) k++;
+      if (k === 0 && !retry) { retry = true; continue; }
+      retry = false;
+      const use = k ? got.slice(0, k) : got;
+      done.push(...use);
+      setBoard((b) => [...b, ...use]);
+      start += use.length; // advance only by what actually completed — truncation self-heals
     }
     setResumeFrom(null); setStatus("");
     return true;
@@ -550,7 +628,7 @@ export default function EkadashiStudio() {
 
   async function generate() {
     setLoading(true); setError(null); setResumeFrom(null);
-    setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null);
+    setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null); setBeats([]);
     setGenEk(ek);
     const wantHi = lang === "hi" || lang === "both";
     const wantEn = lang === "en" || lang === "both";
@@ -559,15 +637,16 @@ export default function EkadashiStudio() {
       if (wantEn) { setStatus("Writing the English katha…"); en = await genStory("en"); setStory((s) => ({ ...s, en })); }
       if (wantHi) { setStatus("कथा लिखी जा रही है…"); hi = await genStory("hi"); setStory((s) => ({ ...s, hi })); }
       setActiveLang(wantHi ? "hi" : "en");
-      const ctx = (en || hi || "").slice(0, 1800);
-      setGenCtx(ctx);
+      const full = (en || hi || "").slice(0, 7000);
+      setGenCtx(full.slice(0, 1800));
 
       setStatus("Building the character sheet…");
       let chars = [];
-      try { chars = parseCharacters(await callClaude(SHEET_SYS, sheetPrompt(ek, ctx))); } catch { chars = []; }
+      try { chars = parseCharacters(await callClaude(SHEET_SYS, sheetPrompt(ek, full))); } catch { chars = []; }
       setCharacters(chars);
 
-      await runBoard(1, scenes, ctx, chars, { ...liveCfg(), ek });
+      const plan = await planScenes(ek, scenes, full);
+      await runBoard(1, scenes, full, chars, { ...liveCfg(), ek }, plan, []);
     } catch (e) {
       setError(e.message || "Something went wrong.");
     } finally {
@@ -575,10 +654,40 @@ export default function EkadashiStudio() {
     }
   }
 
+  const fullStory = () => (story.en || story.hi || genCtx || "").slice(0, 7000);
+
+  /** One new moment per scene, planned over the whole story, so batches never re-tell the same part. */
+  async function planScenes(forEk, total, full) {
+    setStatus("Planning one new moment for each scene…");
+    let plan = [];
+    try { plan = parseBeats(await callClaude(BEATS_SYS, beatsPrompt(forEk, total, full)), total); } catch { plan = []; }
+    setBeats(plan);
+    return plan;
+  }
+
   async function continueBoard() {
     setLoading(true); setError(null);
-    try { await runBoard(board.length + 1, scenes, genCtx, characters, liveCfg()); }
+    try {
+      const full = fullStory();
+      const plan = beats.length === scenes ? beats : await planScenes(genEk, scenes, full);
+      await runBoard(board.length + 1, scenes, full, characters, liveCfg(), plan, board);
+    }
     finally { setLoading(false); setStatus(""); }
+  }
+
+  /** Re-write every scene with a fresh plan; the story and character sheet stay. */
+  async function rebuildBoard() {
+    if (!confirmRebuild) { setConfirmRebuild(true); setTimeout(() => setConfirmRebuild(false), 4000); return; }
+    setConfirmRebuild(false);
+    setLoading(true); setError(null); setResumeFrom(null);
+    setBoard([]);
+    try {
+      const full = fullStory();
+      const plan = await planScenes(genEk, scenes, full);
+      await runBoard(1, scenes, full, characters, liveCfg(), plan, []);
+    } catch (e) {
+      setError(e.message || "Something went wrong.");
+    } finally { setLoading(false); setStatus(""); }
   }
 
   async function genYT() {
@@ -592,7 +701,7 @@ export default function EkadashiStudio() {
 
   async function clearSaved() {
     await store.del(SAVE_KEY);
-    setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null);
+    setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null); setBeats([]);
     setResumeFrom(null); setError(null); setStatus("");
   }
 
@@ -603,6 +712,8 @@ export default function EkadashiStudio() {
   const cfg = liveCfg();
   const runtime = board.length * clip;
   const canContinue = !loading && (resumeFrom !== null || (board.length > 0 && board.length < scenes));
+  const repeats = findRepeats(board);
+  const repeatCount = repeats.filter(Boolean).length;
 
   function fullExport() {
     const P = [];
@@ -788,8 +899,18 @@ export default function EkadashiStudio() {
               <Segmented ariaLabel="View" value={sbView} onChange={setSbView} options={[{ v: "combined", l: "All-in-one" }, { v: "scenes", l: "Per scene" }]} />
               <CopyBtn gold text={allPrompts()} label="Copy all scene prompts" />
               <button className="ghost-gold sm" onClick={() => downloadText(`${(genEk || ek).en.replace(/\s+/g, "-")}-all-prompts.txt`, allPrompts())}><Download size={13} /> .txt</button>
+              {hasStory && (
+                <button className="ghost-gold sm" onClick={rebuildBoard} disabled={loading}>
+                  <RefreshCw size={13} /> {confirmRebuild ? "Tap again to rewrite all scenes" : "Rebuild scenes"}
+                </button>
+              )}
             </div>
             <div className="sb-tip">{sbView === "combined" ? "Every scene prompt in one block — one copy grabs them all, in order." : "Trim with the ✕ on any scene; numbering and dub timecodes recompute."}</div>
+            {repeatCount > 0 && !loading && (
+              <div className="sb-warn">
+                {repeatCount} scene{repeatCount > 1 ? "s repeat" : " repeats"} an earlier scene's line{sbView === "scenes" ? " (marked below)" : " — switch to Per scene to see which"}. Tap <b>Rebuild scenes</b> to write them again with one new moment each; your story and character sheet stay.
+              </div>
+            )}
 
             {sbView === "combined" ? (
               <pre className="combined-pre">{allPrompts()}</pre>
@@ -803,6 +924,7 @@ export default function EkadashiStudio() {
                       <span className="scene-num">{String(i + 1).padStart(2, "0")}</span>
                       <span className="scene-name">{s.title}</span>
                       <span className={"scene-tag " + (isD ? "tag-d" : "tag-n")}>{isD ? "Dialogue" : "Narration"}</span>
+                      {repeats[i] > 0 && <span className="scene-tag tag-r">Repeats {String(repeats[i]).padStart(2, "0")}</span>}
                       <span className="scene-dur"><Film size={12} /> {clip}s</span>
                       <button className="scene-del" aria-label="Remove scene" onClick={() => removeScene(i)}><X size={14} /></button>
                     </div>
@@ -1115,6 +1237,9 @@ const CSS = `
 .scene-tag{font-size:10.5px; letter-spacing:.5px; text-transform:uppercase; padding:3px 8px; border-radius:20px; flex:none; font-weight:600;}
 .tag-d{color:var(--plum-soft); background:rgba(138,92,192,.18); border:1px solid rgba(138,92,192,.35);}
 .tag-n{color:var(--gold-2); background:rgba(230,174,55,.12); border:1px solid rgba(230,174,55,.28);}
+.tag-r{color:#F6D2BC; background:rgba(219,91,34,.16); border:1px solid rgba(219,91,34,.45);}
+.sb-warn{background:rgba(219,91,34,.12); border:1px solid rgba(219,91,34,.4); color:#F6D2BC; border-radius:11px; padding:9px 12px; font-size:12.5px; line-height:1.55; margin:0 0 14px;}
+.sb-warn b{color:#FFE3D0;}
 .scene-dur{display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#B7A986; flex:none;}
 .scene-del{background:rgba(198,64,44,.12); border:1px solid rgba(198,64,44,.3); color:#E7A99B; width:30px; height:30px; border-radius:8px; display:flex; align-items:center; justify-content:center; flex:none; transition:background .15s;}
 .scene-del:hover{background:rgba(198,64,44,.28);}
