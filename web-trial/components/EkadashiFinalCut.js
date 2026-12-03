@@ -21,6 +21,7 @@ import {
   Clapperboard, Youtube, AlertTriangle, RefreshCw, X,
 } from "./ekadashi-icons";
 import { saveFile, makeZip, utf8 } from "./ekadashi-save";
+import { unzipVideos, isZip, videoType } from "./ekadashi-unzip";
 
 /* ================================================================== */
 /*  Settings                                                           */
@@ -973,12 +974,31 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   async function addFiles(fileList) {
     setImportMsg(null);
     const all = [...(fileList || [])];
-    const files = all.filter((f) => (f.type || "").startsWith("video/") || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
-    if (!files.length) { setImportMsg("Those files aren't videos. Choose the .mp4 clips you downloaded from your video tool."); return; }
+    const files = all.filter((f) => !isZip(f) && ((f.type || "").startsWith("video/") || videoType(f.name)));
+    // a .zip of clips: take the videos out of it
+    const zipNotes = [];
+    for (const z of all.filter(isZip)) {
+      setImporting({ label: `Unpacking ${z.name}…` });
+      try {
+        const r = await unzipVideos(z);
+        files.push(...r.files);
+        if (!r.files.length && !r.skipped.length) zipNotes.push(`no videos inside ${z.name}`);
+        if (r.skipped.length) zipNotes.push(`couldn't unpack ${r.skipped.length} from ${z.name}: ${r.skipped.slice(0, 3).join(", ")}${r.skipped.length > 3 ? "…" : ""}`);
+      } catch (e) {
+        zipNotes.push(`couldn't open ${z.name}: ${e.message}`);
+      }
+    }
+    setImporting(null);
+    if (!files.length) {
+      setImportMsg(zipNotes.length
+        ? `No clips added — ${zipNotes.join("; ")}.`
+        : "Those files aren't videos. Choose the .mp4 clips you downloaded from your video tool, or a .zip of them.");
+      return;
+    }
     const have = new Set(clipsRef.current.map((c) => c.name + "|" + c.size));
     const fresh = files.filter((f) => !have.has(f.name + "|" + f.size));
     const skipped = files.length - fresh.length;
-    if (!fresh.length) { setImportMsg("Those clips are already in the list."); return; }
+    if (!fresh.length) { setImportMsg("Those clips are already in the list." + (zipNotes.length ? ` (${zipNotes.join("; ")})` : "")); return; }
     setImporting({ done: 0, total: fresh.length });
     const out = [];
     let idx = 0, done = 0;
@@ -1025,8 +1045,9 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     const bad = out.filter((c) => c.bad).length;
     const notes = [];
     if (skipped) notes.push(`${skipped} already in the list`);
+    notes.push(...zipNotes);
     if (bad) notes.push(`${bad} can't be played in this browser`);
-    if (notes.length) setImportMsg(`Added ${out.length - bad} clip${out.length - bad === 1 ? "" : "s"} (${notes.join(", ")}).`);
+    if (notes.length) setImportMsg(`Added ${out.length - bad} clip${out.length - bad === 1 ? "" : "s"} (${notes.join("; ")}).`);
   }
 
   function reorder(order) {
@@ -1279,10 +1300,10 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
           onDrop={(e) => { e.preventDefault(); setOver(false); addFiles(e.dataTransfer.files); }}
         >
           <Upload size={clips.length ? 18 : 26} />
-          <b>{importing ? `Opening clips… ${importing.done} of ${importing.total}` : clips.length ? "Add more clips" : "Choose all your scene clips"}</b>
-          {!clips.length && <span>Select every video at once (or drop them here). Files named with a scene number, like “scene 12.mp4”, go straight to their place; otherwise they're ordered by when you downloaded them.</span>}
+          <b>{importing ? (importing.label || `Opening clips… ${importing.done} of ${importing.total}`) : clips.length ? "Add more clips" : "Choose all your scene clips"}</b>
+          {!clips.length && <span>Select every video at once, or one .zip that holds them (or drop them here). Files named with a scene number, like “scene 12.mp4”, go straight to their place; otherwise they're ordered by when you downloaded them.</span>}
         </label>
-        <input id="fc-files" ref={fileRef} type="file" accept="video/*,.mp4,.mov,.webm,.m4v" multiple hidden
+        <input id="fc-files" ref={fileRef} type="file" accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.zip,application/zip,application/x-zip-compressed" multiple hidden
           onChange={(e) => { const f = e.target.files; addFiles(f); e.target.value = ""; }} />
         {importMsg && <p className="fc-note">{importMsg}</p>}
 
