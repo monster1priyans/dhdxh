@@ -8,6 +8,8 @@ import {
 import FinalCut from "./EkadashiFinalCut";
 import { callClaude } from "./ekadashi-ai";
 import { saveFile } from "./ekadashi-save";
+import { PlanEditor, SceneTools, Tracker, SCENES_CSS, maxWordsFor, isTooLong, shortenNote } from "./EkadashiScenes";
+import { ProjectBar, PROJECT_CSS, local as projLocal, connectCloud, newProjectId } from "./EkadashiProjects";
 
 /* ================================================================== */
 /*  Ekadashi data — 24 of the year + 2 Adhik-maas                      */
@@ -251,10 +253,55 @@ EMOTION: a short EMOTION/BODY note for dialogue, else leave empty
 SPEAKER: Narrator (V.O.) for narration, else the speaking character's name
 LISTENER: who is addressed (Audience, the visitors, a character name…)
 AUDIO: short music/ambience only — do NOT mention the voice
-HINDI: the spoken line in natural simple Hindi (Devanagari), 1-2 sentences
+HINDI: the spoken line in natural simple Hindi (Devanagari), 1-2 sentences, at most ${maxWordsFor(clip)} words (it must be spoken within ${clip} seconds)
 ENGLISH: the same line in natural English
 
 Keep it wholesome and family-friendly. No on-screen text. Output only the blocks — no preamble, no commentary.`;
+}
+
+function sceneBlock(s) {
+  return [
+    "TYPE: " + (s.type || "narration"), "SENSITIVE: " + (s.sensitive ? "yes" : "no"), "TITLE: " + (s.title || ""),
+    "SCENE: " + (s.scene || ""), "CAMERA: " + (s.camera || ""), "EMOTION: " + (s.emotion || ""),
+    "SPEAKER: " + (s.speaker || ""), "LISTENER: " + (s.listener || ""), "AUDIO: " + (s.audio || ""),
+    "HINDI: " + (s.hindi || ""), "ENGLISH: " + (s.english || ""),
+  ].join("\n");
+}
+
+function rewritePrompt(ek, clip, n, total, story, chars, beat, before, current, after, note) {
+  const max = maxWordsFor(clip);
+  return `Rewrite ONE scene (scene ${n} of ${total}) of a devotional video (each clip ${clip}s) telling the ${ek.en} Ekadashi katha, in premium 3D-animated-film style.
+
+STORY (reference):
+"""${story}"""
+
+CHARACTERS (use these exact ALL-CAPS names):
+${chars}
+${beat ? `\nWHAT THIS SCENE SHOWS: ${beat}\n` : ""}
+${before ? `THE SCENE BEFORE: ${before.title} — ${before.scene} — "${before.hindi}"` : "This is the first scene."}
+${after ? `THE SCENE AFTER: ${after.title} — ${after.scene} — "${after.hindi}"` : "This is the last scene."}
+
+CURRENT VERSION OF SCENE ${n}:
+${sceneBlock(current)}
+
+CHANGE REQUESTED: ${note && note.trim() ? note.trim() : "Make this scene better: clearer action, more feeling, natural lines."}
+
+Keep it the same moment of the story, flowing from the scene before into the scene after without repeating them. The HINDI line must be at most ${max} words so it can be spoken within ${clip} seconds.
+
+Format — plain text, NO JSON. Output exactly ONE block with these labels, each on ONE line, in this exact order:
+TYPE: narration OR dialogue (dialogue only if a character speaks aloud)
+SENSITIVE: yes OR no
+TITLE: a 2-4 word English title
+SCENE: one sentence UNDER 45 WORDS, characters in CAPS
+CAMERA: one sentence under 20 words
+EMOTION: a short EMOTION/BODY note for dialogue, else leave empty
+SPEAKER: Narrator (V.O.) for narration, else the speaking character's name
+LISTENER: who is addressed
+AUDIO: short music/ambience only — do NOT mention the voice
+HINDI: the spoken line in natural simple Hindi (Devanagari), at most ${max} words
+ENGLISH: the same line in natural English
+
+Keep it wholesome and family-friendly. No on-screen text. Output only the block.`;
 }
 
 function ytPrompt(ek, ctx) {
@@ -518,7 +565,7 @@ export default function EkadashiStudio() {
   const [board, setBoard] = useState([]);
   const [activeLang, setActiveLang] = useState("hi");
   const [dubLang, setDubLang] = useState("hi");
-  const [sbView, setSbView] = useState("combined");
+  const [sbView, setSbView] = useState("track");
   const [loaded, setLoaded] = useState(false);
   const [ytMeta, setYtMeta] = useState(null);
   const [mode, setMode] = useState("write");
@@ -535,52 +582,276 @@ export default function EkadashiStudio() {
   const [genCtx, setGenCtx] = useState("");
   const [beats, setBeats] = useState([]);
   const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const [planReview, setPlanReview] = useState(true);
+  const [trackPos, setTrackPos] = useState(0);
+  const [shortening, setShortening] = useState(null);
 
-  // restore last session on open
+  // projects
+  const [projectId, setProjectId] = useState(null);
+  const [projectName, setProjectName] = useState("");
+  const [projects, setProjects] = useState([]);
+  const [sync, setSync] = useState("local");
+  const metaRef = useRef({ id: null, name: "", named: false });
+  const baseline = useRef("");
+  const touchedRef = useRef(false);
+  const cloudRef = useRef(null);
+  const cloudTimer = useRef(null);
+  const cloudBusy = useRef(false);
+  const cloudPending = useRef(new Map()); // project id -> latest save waiting to go up
+
+  /* ---- projects ----------------------------------------------------- */
+  const snapshot = () => ({
+    ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
+    activeLang, dubLang, sbView, engine, narratorVoice, style, neg,
+    genEkEn: genEk ? genEk.en : null, genCtx, mode, beats, planReview, trackPos,
+  });
+
+  /** A project's saved data with every field filled in, in the same shape snapshot() makes. */
+  function normalized(d) {
+    d = d || {};
+    const f = d.ekEn && EKADASHIS.find((e) => e.en === d.ekEn);
+    const g = d.genEkEn && EKADASHIS.find((e) => e.en === d.genEkEn);
+    const e0 = f || nextEkadashi();
+    return {
+      ekEn: e0.en, detail: d.detail || "mid", lang: d.lang || "both",
+      clip: typeof d.clip === "number" ? d.clip : 10, scenes: typeof d.scenes === "number" ? d.scenes : 42,
+      story: d.story || { hi: "", en: "" }, characters: Array.isArray(d.characters) ? d.characters : [],
+      board: Array.isArray(d.board) ? d.board : [], ytMeta: d.ytMeta || null,
+      activeLang: d.activeLang || "hi", dubLang: d.dubLang || "hi", sbView: d.sbView || "track",
+      engine: d.engine || DEFAULT_ENGINE, narratorVoice: d.narratorVoice || DEFAULT_NARRATOR,
+      style: d.style || DEFAULT_STYLE, neg: d.neg || DEFAULT_NEG,
+      genEkEn: (g || e0).en, genCtx: typeof d.genCtx === "string" ? d.genCtx : "",
+      mode: d.mode === "cut" ? "cut" : "write", beats: Array.isArray(d.beats) ? d.beats : [],
+      planReview: d.planReview !== false, trackPos: typeof d.trackPos === "number" ? d.trackPos : 0,
+    };
+  }
+
+  /** Load a project into the page. What it holds becomes the baseline: only real changes are saved. */
+  function applySnapshot(d) {
+    const n = normalized(d);
+    baseline.current = JSON.stringify(n);
+    touchedRef.current = false;
+    const find = (en) => EKADASHIS.find((e) => e.en === en) || nextEkadashi();
+    setEk(find(n.ekEn));
+    setDetail(n.detail);
+    setLang(n.lang);
+    setClip(n.clip);
+    setScenes(n.scenes);
+    setStory(n.story);
+    setCharacters(n.characters);
+    setBoard(n.board);
+    setYtMeta(n.ytMeta);
+    setActiveLang(n.activeLang);
+    setDubLang(n.dubLang);
+    setSbView(n.sbView);
+    setMode(n.mode);
+    setEngine(n.engine);
+    setNarratorVoice(n.narratorVoice);
+    setStyle(n.style);
+    setNeg(n.neg);
+    setGenEk(find(n.genEkEn));
+    setGenCtx(n.genCtx);
+    setBeats(n.beats);
+    setPlanReview(n.planReview);
+    setTrackPos(n.trackPos);
+    setResumeFrom(null); setError(null); setStatus("");
+  }
+
+  const autoName = (d) => {
+    const e = d.genEkEn || d.ekEn;
+    return e && d.story && (d.story.hi || d.story.en) ? `${e} Ekadashi` : "New project";
+  };
+  const metaFor = (id, d, name, named) => ({
+    id, name, named: !!named, ekEn: d.genEkEn || d.ekEn || "",
+    hasStory: !!(d.story && (d.story.hi || d.story.en)),
+    scenes: Array.isArray(d.board) ? d.board.length : 0,
+    done: Array.isArray(d.board) ? d.board.filter((x) => x.status === "done").length : 0,
+    updatedAt: Date.now(),
+  });
+
+  // open the last project (or bring over the single kit saved by older versions), then sync
   useEffect(() => {
+    let alive = true;
     (async () => {
-      const raw = await store.get(SAVE_KEY);
-      if (raw) {
-        try {
-          const d = JSON.parse(raw);
-          if (d.ekEn) { const f = EKADASHIS.find((e) => e.en === d.ekEn); if (f) setEk(f); }
-          if (d.detail) setDetail(d.detail);
-          if (d.lang) setLang(d.lang);
-          if (typeof d.clip === "number") setClip(d.clip);
-          if (typeof d.scenes === "number") setScenes(d.scenes);
-          if (d.story) setStory(d.story);
-          if (Array.isArray(d.characters)) setCharacters(d.characters);
-          if (Array.isArray(d.board)) setBoard(d.board);
-          if (d.ytMeta) setYtMeta(d.ytMeta);
-          if (d.activeLang) setActiveLang(d.activeLang);
-          if (d.dubLang) setDubLang(d.dubLang);
-          if (d.sbView) setSbView(d.sbView);
-          if (d.mode === "write" || d.mode === "cut") setMode(d.mode);
-          if (d.engine) setEngine(d.engine);
-          if (d.narratorVoice) setNarratorVoice(d.narratorVoice);
-          if (d.style) setStyle(d.style);
-          if (d.neg) setNeg(d.neg);
-          if (d.genEkEn) { const g = EKADASHIS.find((e) => e.en === d.genEkEn); if (g) setGenEk(g); }
-          if (typeof d.genCtx === "string") setGenCtx(d.genCtx);
-          if (Array.isArray(d.beats)) setBeats(d.beats);
-        } catch {}
+      let list = projLocal.list();
+      let cur = projLocal.currentId();
+      if (!list.length) {
+        const raw = await store.get(SAVE_KEY);
+        if (raw) {
+          try {
+            const d = JSON.parse(raw);
+            const id = newProjectId();
+            await projLocal.save(metaFor(id, d, autoName(d), false), d);
+            cur = id;
+            list = projLocal.list();
+          } catch {}
+        }
       }
+      let meta = cur ? list.find((x) => x.id === cur) : null;
+      const data = meta ? await projLocal.load(cur) : null;
+      if (!meta || !data) { cur = newProjectId(); meta = null; }
+      if (!alive) return;
+      applySnapshot(data || {});
+      metaRef.current = { id: cur, name: meta ? meta.name : "New project", named: !!(meta && meta.named) };
+      setProjectId(cur);
+      setProjectName(metaRef.current.name);
+      projLocal.setCurrent(cur);
+      setProjects(list);
       setLoaded(true);
+
+      const cloud = await connectCloud();
+      if (!alive || !cloud) return;
+      cloudRef.current = cloud;
+      try {
+        const remote = await cloud.list();
+        setProjects(projLocal.mergeIndex(remote));
+        setSync("synced");
+        // the open project was changed on another device: take that copy if nothing changed here yet
+        const mine = remote.find((x) => x.id === metaRef.current.id);
+        if (mine && mine.updatedAt > ((meta && meta.updatedAt) || 0) && !touchedRef.current) {
+          const d = await cloud.load(mine.id);
+          if (d && alive && !touchedRef.current && metaRef.current.id === mine.id) {
+            applySnapshot(d);
+            metaRef.current = { id: mine.id, name: mine.name, named: !!mine.named };
+            setProjectName(mine.name);
+            await projLocal.save({ ...mine, cloudNewer: false }, d);
+            setProjects(projLocal.list());
+          }
+        }
+        // projects made on this device before syncing: send them up once
+        const have = new Set(remote.map((x) => x.id));
+        for (const m of projLocal.list()) {
+          if (have.has(m.id) || !m.hasStory || !cloudRef.current) continue;
+          const d = await projLocal.load(m.id);
+          if (d) await cloud.save({ ...m, cloudNewer: false }, d);
+        }
+      } catch (e) {
+        setSync("error");
+      }
     })();
+    return () => { alive = false; };
   }, []);
 
-  // auto-save (debounced) whenever anything meaningful changes
+  // every change saves to this device at once, and to the cloud a moment later
   useEffect(() => {
-    if (!loaded) return;
-    const t = setTimeout(() => {
-      store.set(SAVE_KEY, JSON.stringify({
-        ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
-        activeLang, dubLang, sbView, engine, narratorVoice, style, neg,
-        genEkEn: genEk ? genEk.en : null, genCtx, mode, beats,
-      }));
-    }, 400);
+    if (!loaded || !projectId) return;
+    const t = setTimeout(() => { persist(); }, 500);
     return () => clearTimeout(t);
-  }, [loaded, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode, beats]);
+  }, [loaded, projectId, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode, beats, planReview, trackPos]);
+
+  useEffect(() => {
+    const h = () => { if (document.visibilityState === "hidden") { clearTimeout(cloudTimer.current); flushCloud(); } };
+    document.addEventListener("visibilitychange", h);
+    return () => document.removeEventListener("visibilitychange", h);
+  }, []);
+
+  async function persist(force) {
+    const m = metaRef.current;
+    if (!m.id) return;
+    const d = snapshot();
+    const json = JSON.stringify(d);
+    if (json === baseline.current && !force) return; // nothing changed since it was opened or saved
+    baseline.current = json;
+    touchedRef.current = true;
+    const name = m.named ? m.name : autoName(d);
+    if (name !== m.name) { m.name = name; setProjectName(name); }
+    const meta = metaFor(m.id, d, name, m.named);
+    const ok = await projLocal.save(meta, d);
+    setProjects(projLocal.list());
+    if (!ok) setSync("full");
+    scheduleCloud(meta, d);
+  }
+
+  function scheduleCloud(meta, d) {
+    if (!cloudRef.current) return;
+    cloudPending.current.set(meta.id, { meta, d });
+    clearTimeout(cloudTimer.current);
+    cloudTimer.current = setTimeout(flushCloud, 2500);
+  }
+
+  /** Send every waiting project save, one write at a time. */
+  async function flushCloud() {
+    const cloud = cloudRef.current;
+    if (!cloud || cloudBusy.current || !cloudPending.current.size) return;
+    const [id, { meta, d }] = cloudPending.current.entries().next().value;
+    cloudPending.current.delete(id);
+    cloudBusy.current = true;
+    setSync("saving");
+    try {
+      await cloud.save(meta, d);
+      setSync("synced");
+    } catch (e) {
+      setSync("error");
+      // this viewer can't write to the store (or it's gone): keep saving on this device only
+      if (e && ["invalid_argument", "revoked", "not_granted", "capability_disabled"].includes(e.code)) cloudRef.current = null;
+    } finally {
+      cloudBusy.current = false;
+      if (cloudPending.current.size) flushCloud();
+    }
+  }
+
+  async function openProject(id) {
+    if (loading || id === metaRef.current.id) return;
+    await persist();
+    clearTimeout(cloudTimer.current);
+    flushCloud();
+    const meta = projLocal.list().find((x) => x.id === id);
+    let d = await projLocal.load(id);
+    if ((!d || (meta && meta.cloudNewer)) && cloudRef.current) {
+      try {
+        const r = await cloudRef.current.load(id);
+        if (r) { d = r; if (meta) await projLocal.save({ ...meta, cloudNewer: false }, r); }
+      } catch {}
+    }
+    if (!d) { setError("Couldn't open that project."); return; }
+    applySnapshot(d);
+    metaRef.current = { id, name: (meta && meta.name) || autoName(d), named: !!(meta && meta.named) };
+    setProjectId(id);
+    setProjectName(metaRef.current.name);
+    projLocal.setCurrent(id);
+    setProjects(projLocal.list());
+  }
+
+  /** A fresh, empty project that keeps the current settings. */
+  async function newProject() {
+    if (metaRef.current.id) await persist();
+    clearTimeout(cloudTimer.current);
+    flushCloud();
+    const id = newProjectId();
+    applySnapshot({ ekEn: ek.en, detail, lang, clip, scenes, engine, narratorVoice, style, neg, planReview, dubLang });
+    metaRef.current = { id, name: "New project", named: false };
+    setProjectId(id);
+    setProjectName("New project");
+    projLocal.setCurrent(id);
+  }
+
+  async function renameProject(id, name) {
+    if (id === metaRef.current.id) {
+      metaRef.current = { ...metaRef.current, name, named: true };
+      setProjectName(name);
+      await persist(true);
+      return;
+    }
+    const meta = projLocal.list().find((x) => x.id === id);
+    const d = await projLocal.load(id);
+    if (!meta || !d) return;
+    const m = { ...meta, name, named: true, updatedAt: Date.now() };
+    await projLocal.save(m, d);
+    setProjects(projLocal.list());
+    if (cloudRef.current) { try { await cloudRef.current.save(m, d); } catch {} }
+  }
+
+  async function deleteProject(id) {
+    await projLocal.remove(id);
+    if (cloudRef.current) { try { await cloudRef.current.remove(id); } catch {} }
+    setProjects(projLocal.list());
+    if (id === metaRef.current.id) {
+      metaRef.current = { id: null, name: "", named: false };
+      const next = projLocal.list().find((x) => x.hasStory);
+      if (next) await openProject(next.id);
+      else await newProject();
+    }
+  }
 
   const liveCfg = () => ({ clip, engine, style, neg, narratorVoice, ek: genEk });
 
@@ -627,7 +898,8 @@ export default function EkadashiStudio() {
   }
 
   async function generate() {
-    setLoading(true); setError(null); setResumeFrom(null);
+    if (story.hi || story.en) await newProject(); // keep the current kit as its own project
+    setLoading(true); setError(null); setResumeFrom(null); setTrackPos(0);
     setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null); setBeats([]);
     setGenEk(ek);
     const wantHi = lang === "hi" || lang === "both";
@@ -646,6 +918,7 @@ export default function EkadashiStudio() {
       setCharacters(chars);
 
       const plan = await planScenes(ek, scenes, full);
+      if (planReview && plan.length) return; // the plan shows for checking; scenes are written from it
       await runBoard(1, scenes, full, chars, { ...liveCfg(), ek }, plan, []);
     } catch (e) {
       setError(e.message || "Something went wrong.");
@@ -679,8 +952,9 @@ export default function EkadashiStudio() {
   async function rebuildBoard() {
     if (!confirmRebuild) { setConfirmRebuild(true); setTimeout(() => setConfirmRebuild(false), 4000); return; }
     setConfirmRebuild(false);
-    setLoading(true); setError(null); setResumeFrom(null);
-    setBoard([]);
+    setBoard([]); setTrackPos(0); setResumeFrom(null); setError(null);
+    if (planReview) { if (!beats.length) await replan(); return; }
+    setLoading(true);
     try {
       const full = fullStory();
       const plan = await planScenes(genEk, scenes, full);
@@ -688,6 +962,61 @@ export default function EkadashiStudio() {
     } catch (e) {
       setError(e.message || "Something went wrong.");
     } finally { setLoading(false); setStatus(""); }
+  }
+
+  /** Write every scene from the (edited) plan. */
+  async function writeFromPlan() {
+    const plan = beats.map((b) => b.trim()).filter(Boolean);
+    if (!plan.length) return;
+    setBeats(plan); setScenes(plan.length);
+    setLoading(true); setError(null); setResumeFrom(null); setBoard([]); setTrackPos(0);
+    try { await runBoard(1, plan.length, fullStory(), characters, liveCfg(), plan, []); }
+    catch (e) { setError(e.message || "Something went wrong."); }
+    finally { setLoading(false); setStatus(""); }
+  }
+
+  async function replan() {
+    setLoading(true); setError(null);
+    try {
+      const p = await planScenes(genEk, scenes, fullStory());
+      if (!p.length) setError("Couldn't make the scene plan. Try again.");
+    } finally { setLoading(false); setStatus(""); }
+  }
+
+  function setSceneStatus(i, st) {
+    setBoard((b) => b.map((x, j) => (j === i ? { ...x, status: st } : x)));
+  }
+
+  /** A hand edit; a clip already made for this scene is marked to redo. */
+  function saveScene(i, draft) {
+    setBoard((b) => b.map((x, j) => {
+      if (j !== i) return x;
+      const changed = ["title", "scene", "camera", "audio", "hindi", "english"].some((k) => (draft[k] || "") !== (x[k] || ""));
+      return { ...x, ...draft, status: changed && x.status === "done" ? "redo" : x.status };
+    }));
+  }
+
+  async function rewriteScene(i, note) {
+    const cur = board[i];
+    if (!cur) return;
+    const raw = await callClaude(SCENE_SYS, rewritePrompt(genEk, clip, i + 1, board.length, fullStory(), charLines(characters), beats[i] || "", board[i - 1], cur, board[i + 1], note));
+    const got = parseScenes(raw)[0];
+    if (!got) throw new Error("couldn't read the reply");
+    setBoard((b) => b.map((x, j) => (j === i ? { ...got, status: x.status === "done" ? "redo" : x.status } : x)));
+  }
+
+  async function shortenAll() {
+    const idx = board.map((x, i) => (isTooLong(x, clip) ? i : -1)).filter((i) => i >= 0);
+    if (!idx.length) return;
+    setError(null);
+    let k = 0;
+    setShortening({ done: 0, total: idx.length });
+    for (const i of idx) {
+      try { await rewriteScene(i, shortenNote(clip)); }
+      catch (e) { setError(`Couldn't shorten scene ${i + 1}: ${e.message}`); break; }
+      setShortening({ done: ++k, total: idx.length });
+    }
+    setShortening(null);
   }
 
   async function genYT() {
@@ -699,12 +1028,6 @@ export default function EkadashiStudio() {
 
   const removeScene = (i) => setBoard((b) => b.filter((_, j) => j !== i));
 
-  async function clearSaved() {
-    await store.del(SAVE_KEY);
-    setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null); setBeats([]);
-    setResumeFrom(null); setError(null); setStatus("");
-  }
-
   const hasStory = story.hi || story.en;
   const showTabs = story.hi && story.en;
   const storyText = (activeLang === "hi" ? story.hi : story.en) || story.hi || story.en;
@@ -714,6 +1037,7 @@ export default function EkadashiStudio() {
   const canContinue = !loading && (resumeFrom !== null || (board.length > 0 && board.length < scenes));
   const repeats = findRepeats(board);
   const repeatCount = repeats.filter(Boolean).length;
+  const longCount = board.filter((x) => isTooLong(x, clip)).length;
 
   function fullExport() {
     const P = [];
@@ -742,7 +1066,7 @@ export default function EkadashiStudio() {
 
   return (
     <div className="eks-app">
-      <style>{CSS}</style>
+      <style>{CSS + PROJECT_CSS + SCENES_CSS}</style>
       <div className="glow" aria-hidden="true" />
 
       <header className="masthead">
@@ -752,6 +1076,11 @@ export default function EkadashiStudio() {
         <p className="tagline">Story → character sheet → Omni Flash video prompts → final cut → YouTube — one pipeline</p>
       </header>
 
+      {loaded && (
+        <ProjectBar projects={projects} currentId={projectId} currentName={projectName} sync={sync} busy={loading}
+          onOpen={openProject} onNew={newProject} onRename={renameProject} onDelete={deleteProject} />
+      )}
+
       <nav className="modes" aria-label="Steps">
         <button className={"mode" + (mode === "write" ? " on" : "")} aria-pressed={mode === "write"} onClick={() => setMode("write")}><b>1</b> Story &amp; scenes</button>
         <button className={"mode" + (mode === "cut" ? " on" : "")} aria-pressed={mode === "cut"} onClick={() => setMode("cut")}><b>2</b> Final cut &amp; upload</button>
@@ -759,6 +1088,7 @@ export default function EkadashiStudio() {
 
       <div hidden={mode !== "cut"}>
         <FinalCut
+          key={projectId || "none"}
           board={board}
           ek={genEk || ek}
           ytMeta={ytMeta}
@@ -832,10 +1162,15 @@ export default function EkadashiStudio() {
           </button>
         </Collapsible>
 
+        <label className="plan-check" htmlFor="plan-review">
+          <input id="plan-review" type="checkbox" checked={planReview} onChange={(e) => setPlanReview(e.target.checked)} />
+          Let me check the scene plan before the scenes are written
+        </label>
         <button className="generate" onClick={generate} disabled={loading}>
           {loading ? <Loader2 size={18} className="spin" /> : <Sparkles size={18} />}
           <span>{loading ? "Generating…" : "Generate full video kit"}</span>
         </button>
+        {hasStory && !loading && <span className="hint gen-hint">Starts a new project. This one stays saved under Project at the top.</span>}
         {loading && status && <div className="status">{status}</div>}
         {error && <div className="err">{error}{resumeFrom !== null && !loading && <button className="retry" onClick={continueBoard}><RefreshCw size={13} /> Resume</button>}</div>}
       </section>
@@ -889,6 +1224,18 @@ export default function EkadashiStudio() {
           </section>
         )}
 
+        {hasStory && board.length === 0 && beats.length > 0 && (
+          <PlanEditor beats={beats} onChange={setBeats} runtimeLabel={fmtTime(beats.length * clip)}
+            onWrite={writeFromPlan} onReplan={replan} busy={loading} />
+        )}
+        {hasStory && board.length === 0 && beats.length === 0 && !loading && resumeFrom === null && (
+          <section className="card">
+            <div className="section-h"><Clapperboard size={18} /><span>Scenes</span></div>
+            <p className="plan-intro">No scenes yet. Plan one moment per scene from the story, then write them.</p>
+            <button className="ghost-gold" onClick={replan}><Sparkles size={15} /> Plan the scenes</button>
+          </section>
+        )}
+
         {board.length > 0 && (
           <section className="storyboard">
             <div className="sb-head">
@@ -896,7 +1243,7 @@ export default function EkadashiStudio() {
               <div className="sb-meta">{board.length} scenes · {clip}s · {fmtTime(runtime)}</div>
             </div>
             <div className="sb-tools">
-              <Segmented ariaLabel="View" value={sbView} onChange={setSbView} options={[{ v: "combined", l: "All-in-one" }, { v: "scenes", l: "Per scene" }]} />
+              <Segmented ariaLabel="View" value={sbView} onChange={setSbView} options={[{ v: "track", l: "Make clips" }, { v: "combined", l: "All-in-one" }, { v: "scenes", l: "Per scene" }]} />
               <CopyBtn gold text={allPrompts()} label="Copy all scene prompts" />
               <button className="ghost-gold sm" onClick={() => downloadText(`${(genEk || ek).en.replace(/\s+/g, "-")}-all-prompts.txt`, allPrompts())}><Download size={13} /> .txt</button>
               {hasStory && (
@@ -905,14 +1252,28 @@ export default function EkadashiStudio() {
                 </button>
               )}
             </div>
-            <div className="sb-tip">{sbView === "combined" ? "Every scene prompt in one block — one copy grabs them all, in order." : "Trim with the ✕ on any scene; numbering and dub timecodes recompute."}</div>
+            <div className="sb-tip">{sbView === "track" ? "Make the clips one scene at a time. Your place and progress are saved." : sbView === "combined" ? "Every scene prompt in one block — one copy grabs them all, in order." : "Edit or rewrite any scene, or remove it with ✕; numbering and dub timecodes recompute."}</div>
             {repeatCount > 0 && !loading && (
               <div className="sb-warn">
                 {repeatCount} scene{repeatCount > 1 ? "s repeat" : " repeats"} an earlier scene's line{sbView === "scenes" ? " (marked below)" : " — switch to Per scene to see which"}. Tap <b>Rebuild scenes</b> to write them again with one new moment each; your story and character sheet stay.
               </div>
             )}
+            {(longCount > 0 || shortening) && !loading && (
+              <div className="sb-warn">
+                {shortening
+                  ? <>Shortening line {Math.min(shortening.done + 1, shortening.total)} of {shortening.total}…</>
+                  : <>{longCount} Hindi line{longCount > 1 ? "s are" : " is"} too long to say in a {clip}-second clip (aim for {maxWordsFor(clip)} words or fewer).</>}
+                {!shortening && <button className="sb-warn-btn" onClick={shortenAll}>Shorten {longCount > 1 ? "them all" : "it"}</button>}
+              </div>
+            )}
 
-            {sbView === "combined" ? (
+            {sbView === "track" ? (
+              <Tracker board={board} ekEn={(genEk || ek).en} pos={trackPos} setPos={setTrackPos}
+                promptFor={(i) => buildPrompt(board[i], i + 1, cfg, characters)}
+                setSceneStatus={setSceneStatus}
+                renderTools={(i) => <SceneTools key={i} scene={board[i]} n={i + 1} clip={clip} onSave={(d) => saveScene(i, d)} onRewrite={(note) => rewriteScene(i, note)} />}
+                onFinalCut={() => { setMode("cut"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+            ) : sbView === "combined" ? (
               <pre className="combined-pre">{allPrompts()}</pre>
             ) : (
             <div className="scenes">
@@ -925,6 +1286,7 @@ export default function EkadashiStudio() {
                       <span className="scene-name">{s.title}</span>
                       <span className={"scene-tag " + (isD ? "tag-d" : "tag-n")}>{isD ? "Dialogue" : "Narration"}</span>
                       {repeats[i] > 0 && <span className="scene-tag tag-r">Repeats {String(repeats[i]).padStart(2, "0")}</span>}
+                      {s.status && <span className={"scene-tag " + (s.status === "done" ? "tag-ok" : "tag-r")}>{s.status === "done" ? "Made" : "Redo"}</span>}
                       <span className="scene-dur"><Film size={12} /> {clip}s</span>
                       <button className="scene-del" aria-label="Remove scene" onClick={() => removeScene(i)}><X size={14} /></button>
                     </div>
@@ -933,6 +1295,7 @@ export default function EkadashiStudio() {
                       <pre className="prompt-pre">{buildPrompt(s, i + 1, cfg, characters)}</pre>
                     </div>
                     {s.english && <div className="en-ref"><span>EN</span> {s.english}</div>}
+                    <SceneTools scene={s} n={i + 1} clip={clip} onSave={(d) => saveScene(i, d)} onRewrite={(note) => rewriteScene(i, note)} />
                   </div>
                 );
               })}
@@ -1007,7 +1370,7 @@ export default function EkadashiStudio() {
       </div>
 
       <footer className="foot">
-        <p className="foot-saved">✓ Saved automatically on this device — your last kit reloads when you reopen. <button className="foot-clear" onClick={clearSaved}>Clear saved</button></p>
+        <p className="foot-saved">✓ Every change is saved in your project (Project, at the top).</p>
         <p>Stories are AI retellings of traditional Puranic kathas for creative use — verify against scripture for ritual purposes.</p>
         <p className="foot-om">॥ ॐ नमो भगवते वासुदेवाय ॥</p>
       </footer>
@@ -1237,6 +1600,11 @@ const CSS = `
 .scene-tag{font-size:10.5px; letter-spacing:.5px; text-transform:uppercase; padding:3px 8px; border-radius:20px; flex:none; font-weight:600;}
 .tag-d{color:var(--plum-soft); background:rgba(138,92,192,.18); border:1px solid rgba(138,92,192,.35);}
 .tag-n{color:var(--gold-2); background:rgba(230,174,55,.12); border:1px solid rgba(230,174,55,.28);}
+.tag-ok{color:#CFEFD8; background:rgba(63,163,91,.18); border:1px solid rgba(127,227,164,.4);}
+.plan-check{display:flex; align-items:center; gap:9px; font-size:13px; color:#D9CDAF; margin:2px 0 12px; cursor:pointer; line-height:1.4;}
+.plan-check input{accent-color:var(--gold); width:17px; height:17px; flex:none;}
+.gen-hint{display:block; text-align:center; margin-top:8px;}
+.sb-warn-btn{margin-left:8px; display:inline-flex; align-items:center; min-height:30px; padding:4px 10px; border-radius:8px; border:1px solid rgba(219,91,34,.55); background:rgba(219,91,34,.2); color:#FFE3D0; font-size:12.5px;}
 .tag-r{color:#F6D2BC; background:rgba(219,91,34,.16); border:1px solid rgba(219,91,34,.45);}
 .sb-warn{background:rgba(219,91,34,.12); border:1px solid rgba(219,91,34,.4); color:#F6D2BC; border-radius:11px; padding:9px 12px; font-size:12.5px; line-height:1.55; margin:0 0 14px;}
 .sb-warn b{color:#FFE3D0;}

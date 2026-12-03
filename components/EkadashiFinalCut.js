@@ -146,6 +146,94 @@ function probeFile(file) {
   });
 }
 
+/* ---- clip edges: black, frozen or glitchy frames at the start / end ---- */
+const EDGE_STEP = 0.1;
+function frameLuma(d) { let s = 0; for (let i = 0; i < d.length; i += 4) s += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; return s / (d.length / 4); }
+function frameDiff(a, b) { let s = 0; for (let i = 0; i < a.length; i += 4) s += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]); return s / (a.length / 4) / 3; }
+
+/**
+ * Reads small frames from the first and last second (and a few from the
+ * middle, to learn how much the clip normally moves) and suggests a trim:
+ * -> { trimIn, trimOut, why[] } or null when the edges look fine.
+ */
+async function scanEdges(url, duration) {
+  const v = document.createElement("video");
+  v.muted = true; v.playsInline = true; v.preload = "auto";
+  v.src = url;
+  try {
+    if (!(await once(v, "loadedmetadata", 8000))) return null;
+    const dur = duration || v.duration;
+    if (!isFinite(dur) || dur < 2.5) return null;
+    const W = 64, H = 36;
+    const c = document.createElement("canvas");
+    c.width = W; c.height = H;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    const grab = async (t) => { v.currentTime = t; await once(v, "seeked", 4000); g.drawImage(v, 0, 0, W, H); return g.getImageData(0, 0, W, H).data; };
+    const span = Math.min(1, dur / 4);
+    const head = [], tail = [];
+    for (let t = 0; t <= span + 1e-6; t += EDGE_STEP) head.push(r1(t));
+    for (let t = dur - span; t < dur - 0.02; t += EDGE_STEP) tail.push(Math.min(t, dur - 0.04));
+    const F = [];
+    for (const t of head) F.push(await grab(t));
+    const T = [];
+    for (const t of tail) T.push(await grab(t));
+    const M = [];
+    for (const t of [dur / 2 - 0.1, dur / 2, dur / 2 + 0.1]) M.push(await grab(t));
+    const moving = (frameDiff(M[0], M[1]) + frameDiff(M[1], M[2])) / 2;
+    const still = Math.max(0.8, moving * 0.15);
+    const why = [];
+
+    // start: black frames, then frozen frames (only when the clip normally moves), else a one-frame glitch
+    let k = 0;
+    while (k < F.length - 1 && frameLuma(F[k]) < 14) k++;
+    let tin = k ? head[k] : 0;
+    if (k) why.push("black start");
+    if (moving > 2) {
+      let f = k;
+      while (f < F.length - 1 && frameDiff(F[f], F[f + 1]) < still) f++;
+      if (f - k >= 3) { tin = head[f]; why.push("frozen start"); }
+    }
+    if (!tin && F.length > 2) {
+      const d0 = frameDiff(F[0], F[1]), d1 = frameDiff(F[1], F[2]);
+      if (d0 > 25 && d0 > 4 * Math.max(d1, moving)) { tin = head[1]; why.push("glitch at the start"); }
+    }
+
+    // end: the same, walking back from the last frame
+    let e = T.length - 1;
+    while (e > 0 && frameLuma(T[e]) < 14) e--;
+    let tout = dur;
+    if (e < T.length - 1) { tout = tail[e] + EDGE_STEP; why.push("black end"); }
+    if (moving > 2) {
+      let f = e;
+      while (f > 0 && frameDiff(T[f], T[f - 1]) < still) f--;
+      if (e - f >= 3) { tout = tail[f] + 0.05; why.push("frozen end"); }
+    }
+    if (tout === dur && T.length > 2) {
+      const n = T.length - 1, dl = frameDiff(T[n], T[n - 1]), dp = frameDiff(T[n - 1], T[n - 2]);
+      if (dl > 25 && dl > 4 * Math.max(dp, moving)) { tout = tail[n - 1] + 0.02; why.push("glitch at the end"); }
+    }
+
+    // a one-frame glitch only needs 0.1 s cut, so anything from 0.1 s counts
+    tin = tin >= 0.09 ? r1(tin) : 0;
+    tout = dur - tout >= 0.09 ? r1(Math.min(dur, tout)) : dur;
+    if (!tin && tout === dur) return null;
+    if (tout - tin < dur * 0.5) return null; // never suggest cutting away half a clip
+    return { trimIn: tin, trimOut: tout, why };
+  } catch {
+    return null;
+  } finally {
+    v.removeAttribute("src");
+    try { v.load(); } catch {}
+  }
+}
+
+function describeFix(c) {
+  const parts = [];
+  if (c.suggest.trimIn > 0) parts.push(`${fmtSec(c.suggest.trimIn)} from the start`);
+  if (c.suggest.trimOut < c.duration - 0.05) parts.push(`${fmtSec(c.duration - c.suggest.trimOut)} from the end`);
+  return parts.join(" and ");
+}
+
 /** Order clips: by the scene numbers in their names when most have one, else by download time. */
 function arrange(list, order) {
   const items = list.map((c) => ({ ...c }));
@@ -875,6 +963,12 @@ function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onRemove, onRe
             {c.mute && <span className="fc-badge">muted</span>}
             {c.bad && <span className="fc-badge bad">{c.bad}</span>}
           </div>
+          {c.suggest && !c.bad && (
+            <button className="fc-fix-btn" onClick={() => onPatch({ trimIn: c.suggest.trimIn, trimOut: c.suggest.trimOut, suggest: null })}
+              title={c.suggest.why.join(", ")}>
+              <Scissors size={11} /> Fix edges: cut {describeFix(c)} ({c.suggest.why.join(", ")})
+            </button>
+          )}
           {info.hi && !c.bad && <div className="fc-l2">{info.hi}</div>}
           <div className="fc-file">{c.name}</div>
         </div>
@@ -1024,6 +1118,8 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const [music, setMusic] = useState(null);
   const [thumbSaved, setThumbSaved] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [scan, setScan] = useState(null);
+  const scanRun = useRef(0);
 
   const canvasRef = useRef(null);
   const monitorRef = useRef(null);
@@ -1062,7 +1158,29 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
 
   useEffect(() => () => { if (result) URL.revokeObjectURL(result.url); }, [result]);
   useEffect(() => () => { if (music) URL.revokeObjectURL(music.url); }, [music]);
-  useEffect(() => () => { clipsRef.current.forEach((c) => URL.revokeObjectURL(c.url)); if (ctlRef.current) ctlRef.current.stopped = true; }, []);
+  useEffect(() => () => { clipsRef.current.forEach((c) => URL.revokeObjectURL(c.url)); if (ctlRef.current) ctlRef.current.stopped = true; scanRun.current++; }, []);
+
+  /** Look for black, frozen or glitchy frames at each clip's start and end; offer a trim. */
+  async function checkEdges(list) {
+    const run = ++scanRun.current;
+    const todo = list.filter((c) => !c.bad);
+    const total = todo.length;
+    if (!total) { setScan(null); return; }
+    let done = 0;
+    setScan({ done, total });
+    const worker = async () => {
+      while (todo.length && scanRun.current === run) {
+        const c = todo.shift();
+        const fix = await scanEdges(c.url, c.duration);
+        if (scanRun.current !== run) return;
+        setClips((all) => all.map((x) => (x.id === c.id && x.url === c.url ? { ...x, suggest: fix } : x)));
+        done++;
+        setScan({ done, total });
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    if (scanRun.current === run) setScan(null);
+  }
 
   const texts = (n) => {
     const b = board[n - 1];
@@ -1092,6 +1210,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const expected = Math.max(board.length, used.length ? Math.max(...used) : 0);
   const missing = timeline.length ? Array.from({ length: expected }, (_, i) => i + 1).filter((n) => !counts[n]) : [];
   const badCount = clips.filter((c) => c.bad).length;
+  const fixable = clips.filter((c) => c.suggest && !c.bad);
 
   /* ---- clips ------------------------------------------------------ */
   async function addFiles(fileList) {
@@ -1171,6 +1290,8 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     notes.push(...zipNotes);
     if (bad) notes.push(`${bad} can't be played in this browser`);
     if (notes.length) setImportMsg(`Added ${out.length - bad} clip${out.length - bad === 1 ? "" : "s"} (${notes.join("; ")}).`);
+    // new clips with no trims yet: check their edges in the background
+    checkEdges(out.filter((c) => !c.bad && c.trimIn === 0 && c.trimOut >= c.duration - 0.05));
   }
 
   function reorder(order) {
@@ -1468,11 +1589,26 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
               </div>
             )}
 
+            {scan && <p className="fc-note"><b>Checking clip edges…</b> {scan.done} of {scan.total} — looking for frozen, black or glitchy frames at the start and end.</p>}
+            {fixable.length > 0 && (
+              <div className="fc-alert fc-fix">
+                <Scissors size={15} />
+                <div>
+                  <div>{fixable.length} clip{fixable.length > 1 ? "s start or end" : " starts or ends"} with frozen, black or glitchy frames. Each is marked below with the cut it needs.</div>
+                  <div className="fc-ed-row fc-fix-acts">
+                    <button className="fc-btn gold" onClick={() => setClips((all) => all.map((c) => (c.suggest && !c.bad ? { ...c, trimIn: c.suggest.trimIn, trimOut: c.suggest.trimOut, suggest: null } : c)))}>Fix all {fixable.length}</button>
+                    <button className="fc-btn" onClick={() => setClips((all) => all.map((c) => (c.suggest ? { ...c, suggest: null } : c)))}>Ignore</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="fc-bulk">
               <span className="fc-bulk-t"><Scissors size={12} /> Cut the same amount from every clip — handy when AI clips start or end with a frozen or glitchy moment.</span>
               <NumField id="fc-bulk-in" label="From start" value={s.bulkIn} min={0} max={3} onChange={(v) => set("bulkIn", v)} />
               <NumField id="fc-bulk-out" label="From end" value={s.bulkOut} min={0} max={3} onChange={(v) => set("bulkOut", v)} />
               <button className="fc-btn" onClick={applyBulk}>Apply to all clips</button>
+              <button className="fc-btn" onClick={() => checkEdges(usable)} disabled={!!scan}><RefreshCw size={13} /> Check edges again</button>
             </div>
 
             <div className="fc-list">
@@ -1708,6 +1844,10 @@ const FC_CSS = `
 .fc-title{font-size:13.5px; font-weight:600; color:#F3E9D0; min-width:0; overflow-wrap:anywhere;}
 .fc-l2{font-family:var(--f-hi); font-size:13px; color:#CDBF9F; line-height:1.45; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;}
 .fc-file{font-size:11px; color:#8F815F; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0;}
+.fc-fix-btn{align-self:flex-start; display:inline-flex; align-items:center; gap:6px; margin-top:3px; font-size:11.5px; padding:3px 9px; border-radius:12px; border:1px solid rgba(219,91,34,.5); background:rgba(219,91,34,.14); color:#F6D2BC; text-align:left;}
+.fc-fix-btn:hover{background:rgba(219,91,34,.26);}
+.fc-fix > svg{color:var(--saffron);}
+.fc-fix-acts{margin-top:8px;}
 .fc-badge{font-size:10px; letter-spacing:.4px; text-transform:uppercase; padding:2px 7px; border-radius:12px; background:rgba(138,92,192,.18); border:1px solid rgba(138,92,192,.35); color:var(--plum-soft); font-weight:600;}
 .fc-badge.bad{background:rgba(198,64,44,.16); border-color:rgba(198,64,44,.4); color:#F0B3A5; text-transform:none; letter-spacing:0;}
 .fc-acts{display:flex; gap:4px;}
@@ -1726,7 +1866,7 @@ const FC_CSS = `
 .fc-btn:hover:not(:disabled){background:rgba(230,174,55,.18);}
 .fc-btn:disabled{opacity:.45; cursor:not-allowed;}
 .fc-btn.gold{background:linear-gradient(180deg,#E6AE37,#C98A1B); color:#2A1B08; border-color:transparent; font-weight:600;}
-.fc-btn.gold:hover:not(:disabled){filter:brightness(1.08);}
+.fc-btn.gold:hover:not(:disabled){background:linear-gradient(180deg,#F0BC4C,#D4952A);}
 .fc-btn.danger{border-color:rgba(198,64,44,.5); background:rgba(198,64,44,.14); color:#F0B3A5;}
 .fc-num{display:inline-flex; align-items:center; gap:6px; font-size:12.5px; color:#BFB297;}
 .fc-num input{width:4.8em; background:rgba(15,9,28,.65); border:1px solid rgba(230,174,55,.25); border-radius:8px; color:#EDE2C8; padding:6px; font-size:13px; font-variant-numeric:tabular-nums;}
