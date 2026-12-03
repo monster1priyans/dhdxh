@@ -41,6 +41,7 @@ const DEFAULTS = {
   musicVol: 0.15,
   leveler: true,
   bulkIn: 0, bulkOut: 0,
+  markOn: false, markCorner: "br", markMethod: "zoom", markSize: 0.12,
 };
 
 const FORMATS = {
@@ -283,18 +284,87 @@ function makeChapters(parts, total) {
 /* ================================================================== */
 /*  Drawing                                                            */
 /* ================================================================== */
-function drawCover(g, src, W, H) {
-  const sw = src.videoWidth || src.naturalWidth || src.width, sh = src.videoHeight || src.naturalHeight || src.height;
-  if (!sw || !sh) return;
-  const s = Math.max(W / sw, H / sh), dw = sw * s, dh = sh * s;
-  g.drawImage(src, (W - dw) / 2, (H - dh) / 2, dw, dh);
+/*
+ * Corner mark (a logo the video tool stamps on every clip). `mark` is
+ * { corner: "br"|"bl"|"tr"|"tl", size: fraction of the clip's shorter
+ * side, method: "zoom"|"blur" } or null.
+ * zoom: crop a thin strip on the mark's side (the smaller of the two that
+ *       removes it), keeping the aspect ratio, so the mark is simply gone.
+ * blur: draw the full frame, then soften the corner with a feathered blur.
+ */
+function srcRect(vw, vh, mark) {
+  if (!mark || mark.method !== "zoom") return [0, 0, vw, vh];
+  const px = mark.size * Math.min(vw, vh);
+  const fx = px / vw, fy = px / vh;
+  const right = mark.corner[1] === "r", bottom = mark.corner[0] === "b";
+  if (fx <= fy) return [right ? 0 : vw * fx, (vh * fx) / 2, vw * (1 - fx), vh * (1 - fx)];
+  return [(vw * fy) / 2, bottom ? 0 : vh * fy, vw * (1 - fy), vh * (1 - fy)];
+}
+
+/** The corner box (in canvas pixels) for a clip drawn at dx,dy,dw,dh, clipped to the canvas. */
+function markBox(dx, dy, dw, dh, mark, W, H) {
+  const px = mark.size * Math.min(dw, dh);
+  const right = mark.corner[1] === "r", bottom = mark.corner[0] === "b";
+  const x = right ? dx + dw - px : dx, y = bottom ? dy + dh - px : dy;
+  const x0 = Math.max(0, x), y0 = Math.max(0, y), x1 = Math.min(W, x + px), y1 = Math.min(H, y + px);
+  return x1 - x0 < 2 || y1 - y0 < 2 ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0, right, bottom };
+}
+
+let _tiny = null, _patch = null;
+function blurMark(g, dx, dy, dw, dh, mark, W, H) {
+  if (!mark || mark.method !== "blur") return;
+  const b = markBox(dx, dy, dw, dh, mark, W, H);
+  if (!b) return;
+  if (!_tiny) { _tiny = document.createElement("canvas"); _patch = document.createElement("canvas"); }
+  const bw = Math.ceil(b.w), bh = Math.ceil(b.h);
+  _patch.width = bw; _patch.height = bh;
+  const pg = _patch.getContext("2d");
+  pg.imageSmoothingEnabled = true;
+  // fill the box only from the picture around it, never from the mark itself:
+  // the strip beside it stretched across, blended with the strip above (or below) it
+  const sw = Math.max(2, Math.round(b.w * 0.25)), sh = Math.max(2, Math.round(b.h * 0.25));
+  const sx = clamp(b.right ? b.x - sw : b.x + b.w, 0, W - sw);
+  const sy = clamp(b.bottom ? b.y - sh : b.y + b.h, 0, H - sh);
+  pg.drawImage(g.canvas, sx, b.y, sw, b.h, 0, 0, bw, bh);
+  pg.globalAlpha = 0.5;
+  pg.drawImage(g.canvas, b.x, sy, b.w, sh, 0, 0, bw, bh);
+  pg.globalAlpha = 1;
+  // soften the streaks: shrink to a few pixels and stretch back
+  _tiny.width = 8; _tiny.height = Math.max(2, Math.round((8 * bh) / bw));
+  _tiny.getContext("2d").drawImage(_patch, 0, 0, _tiny.width, _tiny.height);
+  pg.clearRect(0, 0, bw, bh);
+  pg.drawImage(_tiny, 0, 0, _tiny.width, _tiny.height, 0, 0, bw, bh);
+  // feather the two sides that face the middle of the picture
+  pg.globalCompositeOperation = "destination-in";
+  const fade = (grad) => { grad.addColorStop(0, "rgba(0,0,0,0)"); grad.addColorStop(0.25, "rgba(0,0,0,1)"); grad.addColorStop(1, "rgba(0,0,0,1)"); return grad; };
+  pg.fillStyle = fade(pg.createLinearGradient(b.right ? 0 : bw, 0, b.right ? bw : 0, 0));
+  pg.fillRect(0, 0, bw, bh);
+  pg.fillStyle = fade(pg.createLinearGradient(0, b.bottom ? 0 : bh, 0, b.bottom ? bh : 0));
+  pg.fillRect(0, 0, bw, bh);
+  pg.globalCompositeOperation = "source-over";
+  const a = g.globalAlpha;
+  g.globalAlpha = 1;
+  g.drawImage(_patch, b.x, b.y, b.w, b.h);
+  g.globalAlpha = a;
+}
+
+function drawCover(g, src, W, H, mark) {
+  const vw = src.videoWidth || src.naturalWidth || src.width, vh = src.videoHeight || src.naturalHeight || src.height;
+  if (!vw || !vh) return null;
+  const [sx, sy, sw, sh] = srcRect(vw, vh, mark);
+  const s = Math.max(W / sw, H / sh), dw = sw * s, dh = sh * s, dx = (W - dw) / 2, dy = (H - dh) / 2;
+  g.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
+  blurMark(g, dx, dy, dw, dh, mark, W, H);
+  return { dx, dy, dw, dh };
 }
 
 let _soft = null;
-function drawVideo(g, v, W, H, fit) {
-  const sw = v.videoWidth, sh = v.videoHeight;
-  if (!sw || !sh) return;
-  if (fit === "cover") return drawCover(g, v, W, H);
+/** Draws a clip frame; returns where it landed on the canvas. */
+function drawVideo(g, v, W, H, fit, mark) {
+  const vw = v.videoWidth, vh = v.videoHeight;
+  if (!vw || !vh) return null;
+  if (fit === "cover") return drawCover(g, v, W, H, mark);
+  const [sx, sy, sw, sh] = srcRect(vw, vh, mark);
   if (Math.abs(sw / sh - W / H) / (W / H) > 0.03) {
     // soft edges: shrink to a few pixels and stretch back up (a cheap blur)
     if (!_soft) { _soft = document.createElement("canvas"); _soft.width = 32; _soft.height = 18; }
@@ -304,8 +374,10 @@ function drawVideo(g, v, W, H, fit) {
     g.fillStyle = "rgba(0,0,0,.45)";
     g.fillRect(0, 0, W, H);
   }
-  const s = Math.min(W / sw, H / sh), dw = sw * s, dh = sh * s;
-  g.drawImage(v, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  const s = Math.min(W / sw, H / sh), dw = sw * s, dh = sh * s, dx = (W - dw) / 2, dy = (H - dh) / 2;
+  g.drawImage(v, sx, sy, sw, sh, dx, dy, dw, dh);
+  blurMark(g, dx, dy, dw, dh, mark, W, H);
+  return { dx, dy, dw, dh };
 }
 
 function wrapLines(g, text, maxW) {
@@ -394,9 +466,9 @@ function roundRect(g, x, y, w, h, r) {
   g.closePath();
 }
 
-function drawThumb(g, v, W, H, title, sub) {
+function drawThumb(g, v, W, H, title, sub, mark) {
   g.fillStyle = "#150D28"; g.fillRect(0, 0, W, H);
-  if (v && v.videoWidth) drawCover(g, v, W, H);
+  if (v && v.videoWidth) drawCover(g, v, W, H, mark);
   const shade = g.createLinearGradient(0, 0, W, 0);
   shade.addColorStop(0, "rgba(12,6,24,0.92)"); shade.addColorStop(0.55, "rgba(12,6,24,0.5)"); shade.addColorStop(1, "rgba(12,6,24,0)");
   g.fillStyle = shade; g.fillRect(0, 0, W, H);
@@ -457,7 +529,7 @@ function makeTicker(fn) {
 }
 
 async function playTimeline(o) {
-  const { canvas, parts, total, from = 0, ctx, out, music, musicVol, leveler, subs, fit, onTick, ctl } = o;
+  const { canvas, parts, total, from = 0, ctx, out, music, musicVol, leveler, subs, fit, mark, onTick, ctl } = o;
   const g = canvas.getContext("2d");
   const W = canvas.width, H = canvas.height;
 
@@ -529,7 +601,7 @@ async function playTimeline(o) {
       if (p.kind === "clip") {
         const s = slot(i);
         if (s.part === i) {
-          if (s.v.readyState >= 2 && a > 0) { g.globalAlpha = a; drawVideo(g, s.v, W, H, fit); }
+          if (s.v.readyState >= 2 && a > 0) { g.globalAlpha = a; drawVideo(g, s.v, W, H, fit, mark); }
           const vol = p.clip.mute ? 0 : (p.clip.vol ?? 1);
           s.gain.gain.setTargetAtTime(vol * audAlpha(p, t), ctx.currentTime, 0.015);
         }
@@ -819,8 +891,58 @@ function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onRemove, onRe
   );
 }
 
+/* ---- corner-mark before/after -------------------------------------- */
+function MarkPreview({ timeline, corner, size, method }) {
+  const [clipId, setClipId] = useState("");
+  const beforeRef = useRef(null), afterRef = useRef(null), vRef = useRef(null);
+  const clip = timeline.find((c) => c.id === clipId) || timeline[0] || null;
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const v = vRef.current, bc = beforeRef.current, ac = afterRef.current;
+      if (!bc || !ac) return;
+      const bg = bc.getContext("2d"), ag = ac.getContext("2d");
+      [bg, ag].forEach((g) => { g.fillStyle = "#0D0818"; g.fillRect(0, 0, 480, 270); });
+      if (!clip || !v) return;
+      if (v.src !== clip.url) { v.src = clip.url; await once(v, "loadedmetadata", 8000); }
+      v.currentTime = clip.trimIn + (clip.trimOut - clip.trimIn) / 2;
+      await once(v, "seeked", 8000);
+      if (cancelled) return;
+      const m = { corner, size, method };
+      const r = drawVideo(bg, v, 480, 270, "contain", null);
+      const b = r && markBox(r.dx, r.dy, r.dw, r.dh, m, 480, 270);
+      if (b) {
+        bg.save();
+        bg.strokeStyle = "#F3D07E"; bg.lineWidth = 2; bg.setLineDash([6, 4]);
+        bg.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+        bg.restore();
+      }
+      drawVideo(ag, v, 480, 270, "contain", m);
+    })();
+    return () => { cancelled = true; };
+  }, [clip && clip.id, clip && clip.url, corner, size, method]);
+
+  if (!timeline.length) return <span className="hint">Add your clips to see the corner before and after.</span>;
+  return (
+    <div className="fc-markprev">
+      {timeline.length > 1 && (
+        <label className="fc-range" htmlFor="fc-mark-clip">Check on
+          <select id="fc-mark-clip" className="fc-select" value={clip ? clip.id : ""} onChange={(e) => setClipId(e.target.value)}>
+            {timeline.map((c) => <option key={c.id} value={c.id}>Scene {c.scene}</option>)}
+          </select>
+        </label>
+      )}
+      <div className="fc-markprev-pair">
+        <figure><canvas ref={beforeRef} width="480" height="270" aria-label="Clip before" /><figcaption>Before: the dashed box should sit over the mark</figcaption></figure>
+        <figure><canvas ref={afterRef} width="480" height="270" aria-label="Clip after" /><figcaption>After</figcaption></figure>
+      </div>
+      <video ref={vRef} muted playsInline preload="auto" hidden />
+    </div>
+  );
+}
+
 /* ---- thumbnail maker ---------------------------------------------- */
-function Thumbnailer({ timeline, ek, apiRef, onSaved, onError }) {
+function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
   const [clipId, setClipId] = useState("");
   const [at, setAt] = useState(0.5);
   const [title, setTitle] = useState(null);
@@ -845,10 +967,10 @@ function Thumbnailer({ timeline, ek, apiRef, onSaved, onError }) {
         v.currentTime = clip.trimIn + (clip.trimOut - clip.trimIn) * at;
         await once(v, "seeked", 8000);
       }
-      if (!cancelled) drawThumb(c.getContext("2d"), clip ? v : null, 1280, 720, tTitle, tSub);
+      if (!cancelled) drawThumb(c.getContext("2d"), clip ? v : null, 1280, 720, tTitle, tSub, mark);
     })();
     return () => { cancelled = true; };
-  }, [clip && clip.id, clip && clip.url, clip && clip.trimIn, clip && clip.trimOut, at, tTitle, tSub]);
+  }, [clip && clip.id, clip && clip.url, clip && clip.trimIn, clip && clip.trimOut, at, tTitle, tSub, JSON.stringify(mark)]);
 
   async function save() {
     const blob = await apiRef.current.blob();
@@ -960,6 +1082,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const hasText = board.length > 0;
   const hasSubs = tl.parts.some((p) => p.kind === "clip" && (p.hi || p.en));
   const fmt = FORMATS[s.res] || FORMATS["1080"];
+  const mark = s.markOn ? { corner: s.markCorner, size: s.markSize, method: s.markMethod } : null;
 
   // scene checks
   const used = timeline.map((c) => c.scene);
@@ -1158,7 +1281,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
       }
       const why = await playTimeline({
         canvas, parts: tl.parts, total: tl.total, from: fromPart, ctx, out,
-        music, musicVol: s.musicVol, leveler: s.leveler, subs: s.subs !== "off", fit: s.fit, ctl,
+        music, musicVol: s.musicVol, leveler: s.leveler, subs: s.subs !== "off", fit: s.fit, mark, ctl,
         onTick: (t) => { runInfo.current = { ...runInfo.current, t }; },
       });
       if (rec) {
@@ -1442,6 +1565,24 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
             <label className="fc-check" htmlFor="fc-level"><input id="fc-level" type="checkbox" checked={s.leveler} onChange={(e) => set("leveler", e.target.checked)} /> Even out loudness</label>
             <span className="hint">AI clips come out louder or softer from scene to scene. This keeps the voice at one level.</span>
           </div>
+          <div className="fc-card-opt fc-wide">
+            <label className="fc-check" htmlFor="fc-mark"><input id="fc-mark" type="checkbox" checked={s.markOn} onChange={(e) => set("markOn", e.target.checked)} /> Hide a logo in the corner</label>
+            <span className="hint">For a mark your video tool puts on every clip, like the Gemini mark. Applies to the exported video and the thumbnail.</span>
+            {s.markOn && (
+              <>
+                <div className="fc-corners" role="group" aria-label="Which corner">
+                  {[["tl", "Top left"], ["tr", "Top right"], ["bl", "Bottom left"], ["br", "Bottom right"]].map(([v, l]) => (
+                    <button key={v} className={"seg-btn" + (s.markCorner === v ? " is-on" : "")} aria-pressed={s.markCorner === v} onClick={() => set("markCorner", v)}>{l}</button>
+                  ))}
+                </div>
+                <Seg label="How to hide it" value={s.markMethod} onChange={(v) => set("markMethod", v)}
+                  options={[{ v: "zoom", l: "Zoom past it" }, { v: "blur", l: "Blur it" }]} />
+                <Range id="fc-mark-size" label="Size" value={s.markSize} min={0.04} max={0.3} step={0.01} onChange={(v) => set("markSize", v)} fmt={(v) => Math.round(v * 100) + "%"} />
+                <span className="hint">{s.markMethod === "zoom" ? "Zoom past it crops a thin strip on that side, so the mark is cleanly gone." : "Blur it keeps the whole picture and paints over the corner with the colours around it."} Make the size just big enough to cover the mark.</span>
+                <MarkPreview timeline={timeline} corner={s.markCorner} size={s.markSize} method={s.markMethod} />
+              </>
+            )}
+          </div>
         </div>
       </section>
 
@@ -1493,7 +1634,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
           </div>
 
           <h3 className="fc-sub-h"><ImageIcon size={15} /> Thumbnail</h3>
-          <Thumbnailer timeline={timeline} ek={ek} apiRef={thumbApi} onSaved={() => setThumbSaved(true)} onError={(t) => setKitMsg({ kind: "err", text: t })} />
+          <Thumbnailer timeline={timeline} ek={ek} mark={mark} apiRef={thumbApi} onSaved={() => setThumbSaved(true)} onError={(t) => setKitMsg({ kind: "err", text: t })} />
 
           <div className="fc-ed-row">
             <button className="fc-btn gold" onClick={saveKit}><Package size={14} /> Save upload kit (.zip)</button>
@@ -1599,6 +1740,14 @@ const FC_CSS = `
 .fc-check{display:flex; align-items:center; gap:8px; font-size:13.5px; color:#EDE2C8; cursor:pointer;}
 .fc-check svg{color:var(--gold);}
 .fc-check input{accent-color:var(--gold); width:17px; height:17px;}
+.fc-wide{grid-column:1 / -1;}
+.fc-corners{display:grid; grid-template-columns:1fr 1fr; gap:6px; background:rgba(21,13,40,.55); padding:4px; border-radius:12px; border:1px solid rgba(230,174,55,.14);}
+.fc-markprev{display:flex; flex-direction:column; gap:8px;}
+.fc-markprev-pair{display:grid; grid-template-columns:1fr 1fr; gap:10px;}
+.fc-markprev figure{margin:0; display:flex; flex-direction:column; gap:4px; min-width:0;}
+.fc-markprev canvas{width:100%; height:auto; aspect-ratio:16/9; border-radius:8px; border:1px solid rgba(230,174,55,.25); display:block; background:#0D0818;}
+.fc-markprev figcaption{font-size:11.5px; color:#A99B7E;}
+.fc-select{background:rgba(15,9,28,.6); border:1px solid rgba(230,174,55,.2); border-radius:9px; color:#EDE2C8; font-size:13px; padding:6px 8px;}
 .fc-in{background:rgba(15,9,28,.6); border:1px solid rgba(230,174,55,.2); border-radius:9px; color:#EDE2C8; font-size:13.5px; padding:8px 10px; width:100%; min-width:0; outline:none;}
 .fc-in:focus{border-color:var(--gold);}
 .fc-in.deva{font-family:var(--f-hi); font-size:15px;}
@@ -1636,6 +1785,7 @@ const FC_CSS = `
   .fc-thumb{width:100px;}
   .fc-opts{grid-template-columns:1fr;}
   .fc-thumbmaker{grid-template-columns:1fr;}
+  .fc-markprev-pair{grid-template-columns:1fr;}
   .fc-drop.compact{flex-direction:column;}
 }
 @media (prefers-reduced-motion: reduce){
