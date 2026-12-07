@@ -27,3 +27,18 @@ export async function callClaude(system, user) {
   }
   throw lastErr;
 }
+
+/** The hosted studio can't send pictures to Claude yet. */
+export async function claudeCanSee() {
+  return 0;
+}
+
+/** Ask Claude for a JSON answer (text only in the hosted studio). */
+export async function askClaudeJson(prompt, opts = {}) {
+  if (opts.images && opts.images.length) throw new Error("checking pictures works inside the Claude app");
+  const text = await callClaude("", prompt + "\n\nReply with only the JSON.");
+  const t = text.trim();
+  try { return JSON.parse(t); } catch {}
+  const a = t.search(/[\[{]/), b = Math.max(t.lastIndexOf("]"), t.lastIndexOf("}"));
+  try { return JSON.parse(t.slice(a, b + 1)); } catch { throw new Error("Claude's answer couldn't be read — try again"); }
+}

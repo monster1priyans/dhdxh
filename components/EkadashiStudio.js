@@ -1093,6 +1093,7 @@ export default function EkadashiStudio() {
           ek={genEk || ek}
           ytMeta={ytMeta}
           promptFor={(n) => (board[n - 1] ? buildPrompt(board[n - 1], n, cfg, characters) : "")}
+          characters={characters}
         />
       </div>
 

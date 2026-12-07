@@ -18,10 +18,18 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Copy, Check, Download, Film, Upload, ArrowUp, ArrowDown, Volume2, VolumeX,
   Eye, EyeOff, Scissors, ImageIcon, Music, Trash, Package, Square, Play,
-  Clapperboard, Youtube, AlertTriangle, RefreshCw, X,
+  Clapperboard, Youtube, AlertTriangle, RefreshCw, X, Mic, ScrollText, Sparkles,
 } from "./ekadashi-icons";
 import { saveFile, makeZip, utf8 } from "./ekadashi-save";
 import { unzipVideos, isZip, videoType } from "./ekadashi-unzip";
+import { fastExport, fastExportReady } from "./ekadashi-fastexport";
+import { Seg, CopyMini, NumField, Range, Skips, RunClock } from "./ekadashi-fcui";
+import { checkClips, readCheck, ISSUES } from "./ekadashi-check";
+import { claudeCanSee } from "./ekadashi-ai";
+import ShortMaker from "./EkadashiShorts";
+import {
+  composeFrame, drawPicture, srcSize, THUMB_STYLES, FONT_HI, FORMATS, audAlpha, blurMark, buildTimeline, clamp, drawCard, drawCover, drawSubtitle, drawThumb, drawVideo, fitText, fmtClock, fmtSec, fmtSrtTime, loadFonts, makeChapters, makeSrt, markBox, once, pad2, r1, roundRect, srcRect, subWindow, visAlpha, wrapLines,
+} from "./ekadashi-render";
 
 /* ================================================================== */
 /*  Settings                                                           */
@@ -42,12 +50,12 @@ const DEFAULTS = {
   leveler: true,
   bulkIn: 0, bulkOut: 0,
   markOn: false, markCorner: "br", markMethod: "zoom", markSize: 0.12,
-};
-
-const FORMATS = {
-  "1080": { w: 1920, h: 1080, vbps: 6000000, label: "1080p" },
-  "720": { w: 1280, h: 720, vbps: 3500000, label: "720p" },
-  short: { w: 1080, h: 1920, vbps: 6000000, label: "Shorts 9:16" },
+  stillDur: 5,
+  duck: true, underVoice: 0.3, narrOffset: 0, narrVol: 1,
+  mantraOn: false, mantraText: "ॐ नमो भगवते वासुदेवाय", mantraPos: "top",
+  chapterTitles: false,
+  shlokaOn: false, shlokaText: "", shlokaMeaning: "", shlokaDur: 6,
+  exportMode: "fast",
 };
 
 const MIME_CANDIDATES = [
@@ -60,40 +68,16 @@ const MIME_CANDIDATES = [
   "video/webm",
 ];
 
-const FONT_HI = `"Noto Sans Devanagari", "Tiro Devanagari Hindi", "Mukta", system-ui, sans-serif`;
-
 /* ================================================================== */
 /*  Small helpers                                                      */
 /* ================================================================== */
 function lsGet(k) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
-const pad2 = (n) => String(n).padStart(2, "0");
-const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
-const r1 = (x) => Math.round(x * 10) / 10;
 const uid = () => Math.random().toString(36).slice(2, 10);
 const natCmp = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 const byTime = (a, b) => (a.lastModified - b.lastModified) || natCmp(a.name, b.name);
-const fmtSec = (x) => r1(x).toFixed(1) + "s";
-function fmtClock(sec) {
-  const s = Math.max(0, Math.round(sec || 0));
-  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
-  return h ? `${h}:${pad2(m)}:${pad2(r)}` : `${m}:${pad2(r)}`;
-}
-function fmtSrtTime(t) {
-  const ms = Math.max(0, Math.round(t * 1000));
-  return `${pad2(Math.floor(ms / 3600000))}:${pad2(Math.floor((ms % 3600000) / 60000))}:${pad2(Math.floor((ms % 60000) / 1000))},${String(ms % 1000).padStart(3, "0")}`;
-}
 function fmtMB(b) { const mb = b / 1048576; return (mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)) + " MB"; }
 function fileSlug(ek) { return ((ek && ek.en) || "Ekadashi").replace(/[^\w]+/g, "-").replace(/^-+|-+$/g, "") + "-Ekadashi"; }
-
-function once(el, ev, ms) {
-  return new Promise((res) => {
-    let timer;
-    const f = () => { clearTimeout(timer); el.removeEventListener(ev, f); res(true); };
-    el.addEventListener(ev, f);
-    timer = setTimeout(() => { el.removeEventListener(ev, f); res(false); }, ms);
-  });
-}
 
 /** Scene number written in a file name: "scene 12", "S07", "12.mp4", "clip_12". */
 function detectScene(name) {
@@ -103,6 +87,40 @@ function detectScene(name) {
   if (!m) m = base.match(/(?:^|[\s_.-])0*(\d{1,3})\s*$/);
   const n = m ? parseInt(m[1], 10) : 0;
   return n >= 1 && n <= 999 ? n : null;
+}
+
+const isPicture = (f) => /^image\/(jpeg|png|webp)$/.test(f.type || "") || /\.(jpe?g|png|webp)$/i.test(f.name || "");
+
+/** Opens a picture: size, a small thumbnail, and the loaded image for drawing. */
+function probeImage(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      let thumb = null;
+      try {
+        const c = document.createElement("canvas");
+        c.width = 192; c.height = 108;
+        drawCover(c.getContext("2d"), img, 192, 108);
+        thumb = c.toDataURL("image/jpeg", 0.72);
+      } catch {}
+      resolve({ url, img, kind: "image", width: img.naturalWidth, height: img.naturalHeight, thumb });
+    };
+    img.onerror = () => resolve({ url, bad: "This picture can't be opened" });
+    img.src = url;
+  });
+}
+
+/** A voice or narration file: its length, ready to play and to mix. */
+function probeAudio(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement("audio");
+    a.preload = "metadata";
+    a.onloadedmetadata = () => resolve({ name: file.name, url, file, duration: isFinite(a.duration) ? a.duration : 0, vol: 1 });
+    a.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    a.src = url;
+  });
 }
 
 /** Opens a file in a hidden <video>: duration, size and a small thumbnail. */
@@ -274,321 +292,6 @@ function pickMime() {
   return null;
 }
 
-async function loadFonts() {
-  if (typeof document === "undefined" || !document.fonts || !document.fonts.load) return;
-  const faces = ["500", "600", "700", "800"].map((w) => `${w} 40px "Noto Sans Devanagari"`);
-  await Promise.race([
-    Promise.all(faces.map((f) => document.fonts.load(f, "अआकथा Aa").catch(() => {}))),
-    new Promise((r) => setTimeout(r, 2500)),
-  ]);
-}
-
-/* ================================================================== */
-/*  Timeline                                                           */
-/* ================================================================== */
-/**
- * parts: intro card → clips → end card, each with start/len on the final
- * timeline plus fade lengths. Crossfades overlap neighbours; dips don't.
- */
-function buildTimeline(clips, s, texts) {
-  const parts = [];
-  if (s.intro && (s.introTitle || "").trim()) parts.push({ kind: "card", len: s.introDur, title: s.introTitle, sub: s.introSub });
-  clips.forEach((c) => {
-    const tx = texts(c.scene);
-    parts.push({
-      kind: "clip", clip: c, len: Math.max(0.5, c.trimOut - c.trimIn),
-      title: tx.title, hi: tx.hi, en: tx.en,
-      sub: s.subs === "hi" ? tx.hi : s.subs === "en" ? tx.en : "",
-    });
-  });
-  if (s.outro && (s.outroTitle || "").trim()) parts.push({ kind: "card", len: s.outroDur, title: s.outroTitle, sub: s.outroSub });
-
-  const mode = s.transition;
-  const d = mode === "cut" ? 0 : s.transDur;
-  let t = 0;
-  parts.forEach((p, i) => {
-    const prev = parts[i - 1];
-    const ov = i > 0 && d > 0 ? Math.min(mode === "fade" ? d : d / 2, p.len / 3, prev.len / 3) : 0;
-    p.fi = i === 0 ? Math.min(0.5, p.len / 3) : ov; // the first part rises from black
-    p.ov = mode === "fade" ? ov : 0;
-    t -= p.ov;
-    p.start = t;
-    t += p.len;
-  });
-  parts.forEach((p, i) => {
-    const next = parts[i + 1];
-    p.fo = !next ? Math.min(0.8, p.len / 3) : mode === "dip" ? next.fi : 0; // picture fade-out
-    p.afo = !next ? p.fo : mode === "fade" ? next.ov : p.fo; // sound fade-out
-  });
-  return { parts, total: Math.max(0, t) };
-}
-
-function visAlpha(p, t) {
-  const a = p.fi > 0 ? clamp((t - p.start) / p.fi, 0, 1) : 1;
-  const b = p.fo > 0 ? clamp((p.start + p.len - t) / p.fo, 0, 1) : 1;
-  return Math.min(a, b);
-}
-function audAlpha(p, t) {
-  const a = p.fi > 0 ? clamp((t - p.start) / p.fi, 0, 1) : 1;
-  const b = p.afo > 0 ? clamp((p.start + p.len - t) / p.afo, 0, 1) : 1;
-  return Math.min(a, b);
-}
-/** When a clip's subtitle is on screen: switches at the middle of a crossfade. */
-function subWindow(parts, i) {
-  const p = parts[i], next = parts[i + 1];
-  return [p.start + (p.ov || 0) / 2, p.start + p.len - (next ? (next.ov || 0) / 2 : 0)];
-}
-
-function makeSrt(parts, lang) {
-  const rows = [];
-  parts.forEach((p, i) => {
-    if (p.kind !== "clip") return;
-    const text = lang === "hi" ? p.hi : p.en;
-    if (!text) return;
-    const [a, b] = subWindow(parts, i);
-    rows.push(`${rows.length + 1}\n${fmtSrtTime(a)} --> ${fmtSrtTime(Math.max(a + 0.3, b - 0.05))}\n${text}\n`);
-  });
-  return rows.join("\n");
-}
-
-/** YouTube chapters: first at 0:00, at least 3, each 10 s or longer. */
-function makeChapters(parts, total) {
-  const cps = parts.filter((p) => p.kind === "clip");
-  const n = cps.length;
-  const k = Math.min(clamp(Math.round(total / 50), 3, 10), Math.floor(n / 2));
-  if (k < 3) return [];
-  const raw = [];
-  for (let i = 0; i < k; i++) {
-    const p = cps[Math.floor((i * n) / k)];
-    raw.push({ t: i === 0 ? 0 : p.start, title: p.title || "Scene " + p.clip.scene });
-  }
-  const ok = [raw[0]];
-  for (let i = 1; i < raw.length; i++) {
-    if (raw[i].t - ok[ok.length - 1].t >= 10 && total - raw[i].t >= 10) ok.push(raw[i]);
-  }
-  return ok.length >= 3 ? ok : [];
-}
-
-/* ================================================================== */
-/*  Drawing                                                            */
-/* ================================================================== */
-/*
- * Corner mark (a logo the video tool stamps on every clip). `mark` is
- * { corner: "br"|"bl"|"tr"|"tl", size: fraction of the clip's shorter
- * side, method: "zoom"|"blur" } or null.
- * zoom: crop a thin strip on the mark's side (the smaller of the two that
- *       removes it), keeping the aspect ratio, so the mark is simply gone.
- * blur: draw the full frame, then soften the corner with a feathered blur.
- */
-function srcRect(vw, vh, mark) {
-  if (!mark || mark.method !== "zoom") return [0, 0, vw, vh];
-  const px = mark.size * Math.min(vw, vh);
-  const fx = px / vw, fy = px / vh;
-  const right = mark.corner[1] === "r", bottom = mark.corner[0] === "b";
-  if (fx <= fy) return [right ? 0 : vw * fx, (vh * fx) / 2, vw * (1 - fx), vh * (1 - fx)];
-  return [(vw * fy) / 2, bottom ? 0 : vh * fy, vw * (1 - fy), vh * (1 - fy)];
-}
-
-/** The corner box (in canvas pixels) for a clip drawn at dx,dy,dw,dh, clipped to the canvas. */
-function markBox(dx, dy, dw, dh, mark, W, H) {
-  const px = mark.size * Math.min(dw, dh);
-  const right = mark.corner[1] === "r", bottom = mark.corner[0] === "b";
-  const x = right ? dx + dw - px : dx, y = bottom ? dy + dh - px : dy;
-  const x0 = Math.max(0, x), y0 = Math.max(0, y), x1 = Math.min(W, x + px), y1 = Math.min(H, y + px);
-  return x1 - x0 < 2 || y1 - y0 < 2 ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0, right, bottom };
-}
-
-let _tiny = null, _patch = null;
-function blurMark(g, dx, dy, dw, dh, mark, W, H) {
-  if (!mark || mark.method !== "blur") return;
-  const b = markBox(dx, dy, dw, dh, mark, W, H);
-  if (!b) return;
-  if (!_tiny) { _tiny = document.createElement("canvas"); _patch = document.createElement("canvas"); }
-  const bw = Math.ceil(b.w), bh = Math.ceil(b.h);
-  _patch.width = bw; _patch.height = bh;
-  const pg = _patch.getContext("2d");
-  pg.imageSmoothingEnabled = true;
-  // fill the box only from the picture around it, never from the mark itself:
-  // the strip beside it stretched across, blended with the strip above (or below) it
-  const sw = Math.max(2, Math.round(b.w * 0.25)), sh = Math.max(2, Math.round(b.h * 0.25));
-  const sx = clamp(b.right ? b.x - sw : b.x + b.w, 0, W - sw);
-  const sy = clamp(b.bottom ? b.y - sh : b.y + b.h, 0, H - sh);
-  pg.drawImage(g.canvas, sx, b.y, sw, b.h, 0, 0, bw, bh);
-  pg.globalAlpha = 0.5;
-  pg.drawImage(g.canvas, b.x, sy, b.w, sh, 0, 0, bw, bh);
-  pg.globalAlpha = 1;
-  // soften the streaks: shrink to a few pixels and stretch back
-  _tiny.width = 8; _tiny.height = Math.max(2, Math.round((8 * bh) / bw));
-  _tiny.getContext("2d").drawImage(_patch, 0, 0, _tiny.width, _tiny.height);
-  pg.clearRect(0, 0, bw, bh);
-  pg.drawImage(_tiny, 0, 0, _tiny.width, _tiny.height, 0, 0, bw, bh);
-  // feather the two sides that face the middle of the picture
-  pg.globalCompositeOperation = "destination-in";
-  const fade = (grad) => { grad.addColorStop(0, "rgba(0,0,0,0)"); grad.addColorStop(0.25, "rgba(0,0,0,1)"); grad.addColorStop(1, "rgba(0,0,0,1)"); return grad; };
-  pg.fillStyle = fade(pg.createLinearGradient(b.right ? 0 : bw, 0, b.right ? bw : 0, 0));
-  pg.fillRect(0, 0, bw, bh);
-  pg.fillStyle = fade(pg.createLinearGradient(0, b.bottom ? 0 : bh, 0, b.bottom ? bh : 0));
-  pg.fillRect(0, 0, bw, bh);
-  pg.globalCompositeOperation = "source-over";
-  const a = g.globalAlpha;
-  g.globalAlpha = 1;
-  g.drawImage(_patch, b.x, b.y, b.w, b.h);
-  g.globalAlpha = a;
-}
-
-function drawCover(g, src, W, H, mark) {
-  const vw = src.videoWidth || src.naturalWidth || src.width, vh = src.videoHeight || src.naturalHeight || src.height;
-  if (!vw || !vh) return null;
-  const [sx, sy, sw, sh] = srcRect(vw, vh, mark);
-  const s = Math.max(W / sw, H / sh), dw = sw * s, dh = sh * s, dx = (W - dw) / 2, dy = (H - dh) / 2;
-  g.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh);
-  blurMark(g, dx, dy, dw, dh, mark, W, H);
-  return { dx, dy, dw, dh };
-}
-
-let _soft = null;
-/** Draws a clip frame; returns where it landed on the canvas. */
-function drawVideo(g, v, W, H, fit, mark) {
-  const vw = v.videoWidth, vh = v.videoHeight;
-  if (!vw || !vh) return null;
-  if (fit === "cover") return drawCover(g, v, W, H, mark);
-  const [sx, sy, sw, sh] = srcRect(vw, vh, mark);
-  if (Math.abs(sw / sh - W / H) / (W / H) > 0.03) {
-    // soft edges: shrink to a few pixels and stretch back up (a cheap blur)
-    if (!_soft) { _soft = document.createElement("canvas"); _soft.width = 32; _soft.height = 18; }
-    _soft.getContext("2d").drawImage(v, 0, 0, 32, 18);
-    g.imageSmoothingEnabled = true;
-    g.drawImage(_soft, 0, 0, W, H);
-    g.fillStyle = "rgba(0,0,0,.45)";
-    g.fillRect(0, 0, W, H);
-  }
-  const s = Math.min(W / sw, H / sh), dw = sw * s, dh = sh * s, dx = (W - dw) / 2, dy = (H - dh) / 2;
-  g.drawImage(v, sx, sy, sw, sh, dx, dy, dw, dh);
-  blurMark(g, dx, dy, dw, dh, mark, W, H);
-  return { dx, dy, dw, dh };
-}
-
-function wrapLines(g, text, maxW) {
-  const words = String(text || "").trim().split(/\s+/).filter(Boolean);
-  const lines = [];
-  let cur = "";
-  for (const w of words) {
-    const t = cur ? cur + " " + w : w;
-    if (!cur || g.measureText(t).width <= maxW) cur = t;
-    else { lines.push(cur); cur = w; }
-  }
-  if (cur) lines.push(cur);
-  return lines;
-}
-function fitText(g, text, maxW, size, weight, maxLines, minSize) {
-  let s = size;
-  for (;;) {
-    g.font = `${weight} ${Math.round(s)}px ${FONT_HI}`;
-    const lines = wrapLines(g, text, maxW);
-    if (lines.length <= maxLines || s <= minSize) return { lines: lines.slice(0, maxLines), size: Math.round(s) };
-    s *= 0.9;
-  }
-}
-
-function drawCard(g, p, W, H, local) {
-  const u = Math.min(W, H);
-  const bg = g.createRadialGradient(W / 2, H * 0.4, 0, W / 2, H * 0.4, Math.max(W, H) * 0.75);
-  bg.addColorStop(0, "#3A2860"); bg.addColorStop(0.55, "#1E1436"); bg.addColorStop(1, "#0E0819");
-  g.fillStyle = bg; g.fillRect(0, 0, W, H);
-  const glow = g.createRadialGradient(W / 2, H * 0.44, 0, W / 2, H * 0.44, u * 0.5);
-  glow.addColorStop(0, "rgba(230,174,55,0.26)"); glow.addColorStop(1, "rgba(230,174,55,0)");
-  g.fillStyle = glow; g.fillRect(0, 0, W, H);
-
-  const zoom = 1 + 0.035 * clamp(local / Math.max(1, p.len), 0, 1);
-  g.save();
-  g.translate(W / 2, H / 2); g.scale(zoom, zoom); g.translate(-W / 2, -H / 2);
-  g.textAlign = "center"; g.textBaseline = "middle";
-  const t = fitText(g, p.title, W * 0.84, u * 0.11, 700, 2, u * 0.05);
-  const lh = t.size * 1.3;
-  const subSize = Math.round(u * 0.045);
-  const blockH = t.lines.length * lh + subSize * 2.4;
-  const y0 = H / 2 - blockH / 2 + lh / 2;
-  g.font = `700 ${t.size}px ${FONT_HI}`;
-  g.fillStyle = "#F1D08A"; g.shadowColor = "rgba(230,174,55,0.55)"; g.shadowBlur = u * 0.03;
-  t.lines.forEach((ln, i) => g.fillText(ln, W / 2, y0 + i * lh));
-  g.shadowBlur = 0;
-  const yl = y0 + (t.lines.length - 1) * lh + lh * 0.72;
-  g.strokeStyle = "rgba(230,174,55,0.7)"; g.lineWidth = Math.max(1, u * 0.003);
-  g.beginPath();
-  g.moveTo(W / 2 - u * 0.17, yl); g.lineTo(W / 2 - u * 0.025, yl);
-  g.moveTo(W / 2 + u * 0.025, yl); g.lineTo(W / 2 + u * 0.17, yl);
-  g.stroke();
-  g.fillStyle = "#DB5B22"; g.beginPath(); g.arc(W / 2, yl, u * 0.008, 0, Math.PI * 2); g.fill();
-  if (p.sub) {
-    g.font = `500 ${subSize}px ${FONT_HI}`; g.fillStyle = "#EFE6D2";
-    g.fillText(p.sub, W / 2, yl + subSize * 1.35, W * 0.9);
-  }
-  g.restore();
-}
-
-function drawSubtitle(g, text, W, H, alpha) {
-  const u = Math.min(W, H);
-  const portrait = H > W;
-  const t = fitText(g, text, W * 0.86, u * (portrait ? 0.058 : 0.05), 600, 3, u * 0.03);
-  const lh = t.size * 1.32;
-  const bottom = H - (portrait ? H * 0.2 : H * 0.075);
-  g.save();
-  g.globalAlpha = alpha;
-  g.textAlign = "center"; g.textBaseline = "alphabetic";
-  g.font = `600 ${t.size}px ${FONT_HI}`;
-  g.lineJoin = "round"; g.lineWidth = Math.max(2, t.size * 0.16);
-  g.strokeStyle = "rgba(0,0,0,0.85)"; g.fillStyle = "#FFFFFF";
-  t.lines.forEach((ln, i) => {
-    const y = bottom - (t.lines.length - 1 - i) * lh;
-    g.strokeText(ln, W / 2, y);
-    g.fillText(ln, W / 2, y);
-  });
-  g.restore();
-}
-
-function roundRect(g, x, y, w, h, r) {
-  g.beginPath();
-  g.moveTo(x + r, y);
-  g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
-  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r);
-  g.closePath();
-}
-
-function drawThumb(g, v, W, H, title, sub, mark) {
-  g.fillStyle = "#150D28"; g.fillRect(0, 0, W, H);
-  if (v && v.videoWidth) drawCover(g, v, W, H, mark);
-  const shade = g.createLinearGradient(0, 0, W, 0);
-  shade.addColorStop(0, "rgba(12,6,24,0.92)"); shade.addColorStop(0.55, "rgba(12,6,24,0.5)"); shade.addColorStop(1, "rgba(12,6,24,0)");
-  g.fillStyle = shade; g.fillRect(0, 0, W, H);
-  const x = W * 0.055;
-  g.textAlign = "left"; g.textBaseline = "middle";
-  g.font = `700 ${Math.round(H * 0.045)}px ${FONT_HI}`;
-  const pill = "एकादशी व्रत कथा";
-  const pw = g.measureText(pill).width + H * 0.06;
-  g.fillStyle = "#DB5B22"; roundRect(g, x, H * 0.1, pw, H * 0.085, H * 0.042); g.fill();
-  g.fillStyle = "#FFF5E6"; g.fillText(pill, x + H * 0.03, H * 0.1 + H * 0.0435);
-
-  const t = fitText(g, title, W * 0.6, H * 0.15, 800, 3, H * 0.07);
-  const lh = t.size * 1.2;
-  const y0 = H * 0.27 + lh / 2;
-  g.font = `800 ${t.size}px ${FONT_HI}`;
-  g.lineJoin = "round"; g.lineWidth = t.size * 0.14; g.strokeStyle = "rgba(20,8,0,0.9)";
-  t.lines.forEach((ln, i) => {
-    const y = y0 + i * lh;
-    g.strokeText(ln, x, y);
-    const gold = g.createLinearGradient(0, y - t.size / 2, 0, y + t.size / 2);
-    gold.addColorStop(0, "#FFF1C4"); gold.addColorStop(1, "#E6AE37");
-    g.fillStyle = gold; g.fillText(ln, x, y);
-  });
-  if (sub) {
-    const ys = y0 + t.lines.length * lh + H * 0.01;
-    g.font = `600 ${Math.round(H * 0.055)}px ${FONT_HI}`;
-    g.lineWidth = H * 0.012;
-    g.strokeText(sub, x, ys, W * 0.6);
-    g.fillStyle = "#FFFFFF"; g.fillText(sub, x, ys, W * 0.6);
-  }
-}
-
 /* ================================================================== */
 /*  Playback engine (preview + export share it)                        */
 /* ================================================================== */
@@ -617,10 +320,13 @@ function makeTicker(fn) {
 }
 
 async function playTimeline(o) {
-  const { canvas, parts, total, from = 0, ctx, out, music, musicVol, leveler, subs, fit, mark, onTick, ctl } = o;
+  const { canvas, parts, total, from = 0, ctx, out, music, musicVol, leveler, subs, fit, mark, overlays,
+    narration, duck, underVoice = 0.3, onTick, ctl } = o;
   const g = canvas.getContext("2d");
   const W = canvas.width, H = canvas.height;
 
+  // sound: clips -> clipBus (lowered under a voice) -> bus; voices -> voiceBus -> bus;
+  // bus -> loudness leveler -> out; music -> fades -> duck -> out
   const bus = ctx.createGain();
   if (leveler) {
     const comp = ctx.createDynamicsCompressor();
@@ -629,8 +335,13 @@ async function playTimeline(o) {
     const makeup = ctx.createGain(); makeup.gain.value = 1.5;
     bus.connect(comp); comp.connect(makeup); makeup.connect(out);
   } else bus.connect(out);
+  const clipBus = ctx.createGain(); clipBus.connect(bus);
+  const voiceBus = ctx.createGain(); voiceBus.connect(bus);
+  const meter = ctx.createAnalyser(); meter.fftSize = 1024; voiceBus.connect(meter);
+  const meterBuf = new Float32Array(meter.fftSize);
+  let voiceAt = -1e9;
 
-  // three players in rotation: outgoing, current, next (preloaded)
+  // three players in rotation: outgoing, current, next (preloaded) — each with its scene's voice
   const holder = document.createElement("div");
   holder.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0;pointer-events:none;";
   document.body.appendChild(holder);
@@ -638,10 +349,16 @@ async function playTimeline(o) {
     const v = document.createElement("video");
     v.playsInline = true; v.preload = "auto";
     holder.appendChild(v);
-    const src = ctx.createMediaElementSource(v);
+    const vs = ctx.createMediaElementSource(v);
     const gain = ctx.createGain(); gain.gain.value = 0;
-    src.connect(gain); gain.connect(bus);
-    return { v, gain, part: -1, started: false, ready: null };
+    vs.connect(gain); gain.connect(clipBus);
+    const a = document.createElement("audio");
+    a.preload = "auto";
+    holder.appendChild(a);
+    const as = ctx.createMediaElementSource(a);
+    const vgain = ctx.createGain(); vgain.gain.value = 0;
+    as.connect(vgain); vgain.connect(voiceBus);
+    return { v, gain, a, vgain, part: -1, started: false, ready: null };
   });
   let mus = null;
   if (music) {
@@ -650,10 +367,22 @@ async function playTimeline(o) {
     holder.appendChild(a);
     const s = ctx.createMediaElementSource(a);
     const mg = ctx.createGain(); mg.gain.value = 0;
-    s.connect(mg); mg.connect(out);
-    mus = { a, g: mg };
+    const md = ctx.createGain();
+    s.connect(mg); mg.connect(md); md.connect(out);
+    mus = { a, g: mg, d: md };
+  }
+  let narr = null;
+  if (narration) {
+    const a = document.createElement("audio");
+    a.preload = "auto"; a.src = narration.url;
+    holder.appendChild(a);
+    const s = ctx.createMediaElementSource(a);
+    const ng = ctx.createGain(); ng.gain.value = narration.vol ?? 1;
+    s.connect(ng); ng.connect(voiceBus);
+    narr = { a, offset: Math.max(0, narration.offset || 0), started: false };
   }
 
+  const isPic = (p) => p.clip.kind === "image";
   const slot = (i) => pool[i % 3];
   const prepare = (i) => {
     const p = parts[i];
@@ -662,6 +391,8 @@ async function playTimeline(o) {
     if (s.part === i && s.ready) return s.ready;
     s.part = i; s.started = false;
     s.ready = (async () => {
+      if (p.voice) { if (s.a.src !== p.voice.url) s.a.src = p.voice.url; s.a.pause(); }
+      if (isPic(p)) return;
       const v = s.v;
       if (v.src !== p.clip.url) { v.src = p.clip.url; await once(v, "loadedmetadata", 10000); }
       v.pause(); v.playbackRate = 1;
@@ -678,36 +409,18 @@ async function playTimeline(o) {
   let t0 = runT0;
   const tStart = parts[from] ? parts[from].start : 0;
 
-  const draw = (t) => {
-    g.globalAlpha = 1; g.fillStyle = "#000"; g.fillRect(0, 0, W, H);
-    let subTxt = "", subA = 0;
-    for (let i = 0; i < parts.length; i++) {
-      const p = parts[i];
-      if (p.start > t) break;
-      if (t >= p.start + p.len) continue;
-      const a = visAlpha(p, t);
-      if (p.kind === "clip") {
-        const s = slot(i);
-        if (s.part === i) {
-          if (s.v.readyState >= 2 && a > 0) { g.globalAlpha = a; drawVideo(g, s.v, W, H, fit, mark); }
-          const vol = p.clip.mute ? 0 : (p.clip.vol ?? 1);
-          s.gain.gain.setTargetAtTime(vol * audAlpha(p, t), ctx.currentTime, 0.015);
-        }
-        if (subs && p.sub) {
-          const [sa, sb] = subWindow(parts, i);
-          if (t >= sa && t < sb) { subTxt = p.sub; subA = a; }
-        }
-      } else if (a > 0) {
-        g.globalAlpha = a;
-        drawCard(g, p, W, H, t - p.start);
-      }
-    }
-    g.globalAlpha = 1;
-    if (subTxt) drawSubtitle(g, subTxt, W, H, subA);
-    if (mus) {
-      const fin = clamp((performance.now() - runT0) / 1500, 0, 1), fout = clamp((total - t) / 2.5, 0, 1);
-      mus.g.gain.setTargetAtTime(musicVol * Math.min(fin, fout), ctx.currentTime, 0.05);
-    }
+  const placeNarration = (t) => {
+    if (!narr) return;
+    if (t >= narr.offset) {
+      try { narr.a.currentTime = t - narr.offset; } catch {}
+      narr.a.play().catch(() => {});
+      narr.started = true;
+    } else { narr.a.pause(); narr.started = false; }
+  };
+  const sourceFor = (i, p) => {
+    if (isPic(p)) return p.clip.img || null;
+    const s = slot(i);
+    return s.part === i && s.v.readyState >= 2 ? s.v : null;
   };
 
   return new Promise((resolve) => {
@@ -717,8 +430,9 @@ async function playTimeline(o) {
       if (finished) return;
       finished = true;
       if (stopTick) stopTick();
-      pool.forEach((s) => { try { s.v.pause(); s.v.removeAttribute("src"); s.v.load(); } catch {} });
+      pool.forEach((s) => { try { s.v.pause(); s.v.removeAttribute("src"); s.v.load(); s.a.pause(); s.a.removeAttribute("src"); } catch {} });
       if (mus) { try { mus.a.pause(); } catch {} }
+      if (narr) { try { narr.a.pause(); } catch {} }
       holder.remove();
       resolve(why);
     };
@@ -731,13 +445,12 @@ async function playTimeline(o) {
         ctl.seekBy = 0;
         t0 = performance.now() - (target - tStart) * 1000;
         pool.forEach((s) => {
-          try { s.v.pause(); } catch {}
+          try { s.v.pause(); s.a.pause(); } catch {}
           s.started = false;
-          s.gain.gain.cancelScheduledValues(ctx.currentTime);
-          s.gain.gain.setValueAtTime(0, ctx.currentTime);
+          [s.gain, s.vgain].forEach((n) => { n.gain.cancelScheduledValues(ctx.currentTime); n.gain.setValueAtTime(0, ctx.currentTime); });
         });
         parts.forEach((p, i) => {
-          if (p.kind !== "clip" || p.start > target || target >= p.start + p.len) return;
+          if (p.kind !== "clip" || isPic(p) || p.start > target || target >= p.start + p.len) return;
           const s = slot(i);
           if (s.part === i) { try { s.v.currentTime = p.clip.trimIn + (target - p.start); } catch {} }
         });
@@ -745,9 +458,15 @@ async function playTimeline(o) {
           const d = mus.a.duration;
           try { mus.a.currentTime = (((target - tStart) % d) + d) % d; } catch {}
         }
+        placeNarration(target);
       }
       const t = tStart + (performance.now() - t0) / 1000;
-      if (t >= total) { draw(total); return end("done"); }
+      if (t >= total) {
+        composeFrame(g, W, H, parts, total, { fit, mark, subs, overlays }, sourceFor);
+        return end("done");
+      }
+      if (narr && !narr.started && t >= narr.offset) placeNarration(t);
+
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
         if (p.start > t) break;
@@ -755,23 +474,51 @@ async function playTimeline(o) {
         if (p.kind !== "clip") { if (t < pend) prepare(i + 1); continue; }
         const s = slot(i);
         if (t >= pend) {
-          if (s.part === i && !s.v.paused) { s.v.pause(); s.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.01); }
+          if (s.part === i) {
+            if (!s.v.paused) s.v.pause();
+            if (!s.a.paused) s.a.pause();
+            s.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.01);
+            s.vgain.gain.setTargetAtTime(0, ctx.currentTime, 0.01);
+          }
           continue;
         }
         if (s.part !== i) { prepare(i); continue; }
         if (!s.started) {
           s.started = true;
-          s.v.play().catch(() => {});
+          if (!isPic(p)) s.v.play().catch(() => {});
+          if (p.voice) { try { s.a.currentTime = Math.max(0, t - p.start); } catch {} s.a.play().catch(() => {}); }
           prepare(i + 1);
-        } else if (!s.v.seeking && !s.v.ended) {
-          if (s.v.paused && performance.now() > (s.retryAt || 0)) { s.retryAt = performance.now() + 500; s.v.play().catch(() => {}); }
-          // keep each clip in step with the timeline clock
-          const want = p.clip.trimIn + (t - p.start), diff = s.v.currentTime - want;
-          if (Math.abs(diff) > 0.75) s.v.currentTime = want + 0.05;
-          else s.v.playbackRate = diff > 0.06 ? 0.94 : diff < -0.06 ? 1.06 : 1;
+        } else {
+          if (!isPic(p) && !s.v.seeking && !s.v.ended) {
+            if (s.v.paused && performance.now() > (s.retryAt || 0)) { s.retryAt = performance.now() + 500; s.v.play().catch(() => {}); }
+            // keep each clip in step with the timeline clock
+            const want = p.clip.trimIn + (t - p.start), diff = s.v.currentTime - want;
+            if (Math.abs(diff) > 0.75) s.v.currentTime = want + 0.05;
+            else s.v.playbackRate = diff > 0.06 ? 0.94 : diff < -0.06 ? 1.06 : 1;
+          }
+          if (p.voice && !s.a.paused && Math.abs(s.a.currentTime - (t - p.start)) > 0.35) {
+            try { s.a.currentTime = t - p.start; } catch {}
+          }
         }
+        const vol = isPic(p) || p.clip.mute ? 0 : (p.clip.vol ?? 1);
+        s.gain.gain.setTargetAtTime(vol * audAlpha(p, t), ctx.currentTime, 0.015);
+        s.vgain.gain.setTargetAtTime(p.voice ? (p.voice.vol ?? 1) : 0, ctx.currentTime, 0.015);
       }
-      draw(t);
+
+      // a voice is speaking: lower the music and the clips' own sound
+      meter.getFloatTimeDomainData(meterBuf);
+      let sum = 0;
+      for (let k = 0; k < meterBuf.length; k++) sum += meterBuf[k] * meterBuf[k];
+      if (Math.sqrt(sum / meterBuf.length) > 0.012) voiceAt = performance.now();
+      const speaking = duck && performance.now() - voiceAt < 350;
+      clipBus.gain.setTargetAtTime(speaking ? underVoice : 1, ctx.currentTime, 0.12);
+      if (mus) {
+        const fin = clamp((performance.now() - runT0) / 1500, 0, 1), fout = clamp((total - t) / 2.5, 0, 1);
+        mus.g.gain.setTargetAtTime(musicVol * Math.min(fin, fout), ctx.currentTime, 0.05);
+        mus.d.gain.setTargetAtTime(speaking ? 0.3 : 1, ctx.currentTime, 0.15);
+      }
+
+      composeFrame(g, W, H, parts, t, { fit, mark, subs, overlays }, sourceFor);
       if (onTick) onTick(t);
     });
   });
@@ -780,35 +527,6 @@ async function playTimeline(o) {
 /* ================================================================== */
 /*  Small UI pieces                                                    */
 /* ================================================================== */
-function Seg({ value, onChange, options, label, disabled }) {
-  return (
-    <div className="seg" role="group" aria-label={label}>
-      {options.map((o) => (
-        <button key={o.v} className={"seg-btn" + (value === o.v ? " is-on" : "")} aria-pressed={value === o.v}
-          disabled={disabled || o.disabled} onClick={() => onChange(o.v)}>{o.l}</button>
-      ))}
-    </div>
-  );
-}
-
-function CopyMini({ text, label, children }) {
-  const [done, setDone] = useState(false);
-  return (
-    <button className="fc-btn" aria-label={label} onClick={async () => {
-      try { await navigator.clipboard.writeText(text); }
-      catch {
-        const ta = document.createElement("textarea");
-        ta.value = text; document.body.appendChild(ta); ta.select();
-        try { document.execCommand("copy"); } catch {}
-        ta.remove();
-      }
-      setDone(true); setTimeout(() => setDone(false), 1400);
-    }}>
-      {done ? <Check size={13} /> : <Copy size={13} />} {done ? "Copied" : children || "Copy"}
-    </button>
-  );
-}
-
 function SceneNum({ id, value, onCommit, disabled }) {
   const [v, setV] = useState(String(value || ""));
   useEffect(() => setV(String(value || "")), [value]);
@@ -826,72 +544,11 @@ function SceneNum({ id, value, onCommit, disabled }) {
   );
 }
 
-function NumField({ id, label, value, min, max, onChange }) {
-  const [v, setV] = useState(r1(value).toFixed(1));
-  useEffect(() => setV(r1(value).toFixed(1)), [value]);
-  const commit = () => {
-    const n = parseFloat(v);
-    if (!isFinite(n)) { setV(r1(value).toFixed(1)); return; }
-    const c = r1(clamp(n, min, max));
-    setV(c.toFixed(1));
-    if (c !== value) onChange(c);
-  };
-  return (
-    <label className="fc-num" htmlFor={id}>{label}
-      <input id={id} type="number" step="0.1" inputMode="decimal" value={v}
-        onChange={(e) => setV(e.target.value)} onBlur={commit}
-        onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} />s
-    </label>
-  );
-}
-
-function Range({ id, label, value, min, max, step, onChange, fmt }) {
-  return (
-    <label className="fc-range" htmlFor={id}>{label}
-      <input id={id} type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(parseFloat(e.target.value))} />
-      <output htmlFor={id}>{fmt ? fmt(value) : value}</output>
-    </label>
-  );
-}
-
-const SKIPS = [
-  [-10, "−10s", "Back 10 seconds"],
-  [-5, "−5s", "Back 5 seconds"],
-  [5, "+5s", "Forward 5 seconds"],
-  [10, "+10s", "Forward 10 seconds"],
-];
-function Skips({ label, onSkip }) {
-  return (
-    <div className="fc-skip" role="group" aria-label={label}>
-      {SKIPS.map(([d, l, a]) => (
-        <button key={d} className="fc-btn" aria-label={a} onClick={() => onSkip(d)}>{l}</button>
-      ))}
-    </div>
-  );
-}
-
-/** Live time readout that re-renders only itself while a preview/export runs. */
-function RunClock({ infoRef, running }) {
-  const [, force] = useState(0);
-  useEffect(() => {
-    if (!running) return;
-    const i = setInterval(() => force((n) => n + 1), 250);
-    return () => clearInterval(i);
-  }, [running]);
-  const { t = 0, total = 0 } = infoRef.current || {};
-  const pct = total > 0 ? clamp((t / total) * 100, 0, 100) : 0;
-  return (
-    <>
-      <span className="fc-time">{fmtClock(t)} / {fmtClock(total)}{running && total > t ? ` · ${fmtClock(total - t)} left` : ""}</span>
-      <div className="fc-prog" aria-hidden="true"><span style={{ width: pct + "%" }} /></div>
-    </>
-  );
-}
-
 /* ---- one clip in the list ---------------------------------------- */
 function ClipEditor({ c, onPatch, onRemove, onReplace, onPreviewFrom, prompt }) {
   const vRef = useRef(null);
   const repRef = useRef(null);
+  const voiceRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   useEffect(() => {
     const v = vRef.current;
@@ -908,8 +565,57 @@ function ClipEditor({ c, onPatch, onRemove, onReplace, onPreviewFrom, prompt }) 
         <div className="fc-ed-row">
           <button className="fc-btn" onClick={() => repRef.current.click()}><Upload size={13} /> Replace clip</button>
           <button className="fc-btn danger" onClick={onRemove}><Trash size={13} /> Remove</button>
-          <input ref={repRef} type="file" accept="video/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) onReplace(f); }} />
+          <input ref={repRef} type="file" accept="video/*,image/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) onReplace(f); }} />
         </div>
+      </div>
+    );
+  }
+  const len = c.trimOut - c.trimIn;
+  const voice = (
+    <div className="fc-voice">
+      <span className="fc-lbl"><Mic size={12} /> Voice for this scene</span>
+      {c.voice ? (
+        <>
+          <span className="fc-file">{c.voice.name} · {fmtSec(c.voice.duration)}{c.voice.duration > len + 0.05 ? " — longer than the scene, so the end is cut" : ""}</span>
+          <audio src={c.voice.url} controls preload="metadata" className="fc-voice-player" />
+          <div className="fc-ed-row">
+            <Range id={"fc-vv-" + c.id} label="Voice volume" value={c.voice.vol ?? 1} min={0} max={2} step={0.05} onChange={(v) => onPatch({ voice: { ...c.voice, vol: v } })} fmt={(v) => Math.round(v * 100) + "%"} />
+            <button className="fc-btn" onClick={() => onPatch({ voice: null })}><X size={13} /> Remove voice</button>
+          </div>
+        </>
+      ) : (
+        <div className="fc-ed-row">
+          <span className="hint">Your own recording of this scene's line, or one from a voice tool. It starts with the scene.</span>
+          <button className="fc-btn" onClick={() => voiceRef.current.click()}><Upload size={13} /> Add a voice file</button>
+        </div>
+      )}
+      <input ref={voiceRef} type="file" accept="audio/*" hidden onChange={async (e) => {
+        const f = e.target.files[0]; e.target.value = "";
+        if (!f) return;
+        const v = await probeAudio(f);
+        if (v) onPatch({ voice: v });
+      }} />
+    </div>
+  );
+  const lastRow = (
+    <div className="fc-ed-row">
+      {prompt && <CopyMini text={prompt} label="Copy this scene's video prompt">Copy prompt to remake</CopyMini>}
+      <button className="fc-btn" onClick={() => repRef.current.click()}><Upload size={13} /> Replace</button>
+      <button className="fc-btn danger" onClick={onRemove}><Trash size={13} /> Remove</button>
+      <input ref={repRef} type="file" accept="video/*,image/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) onReplace(f); }} />
+    </div>
+  );
+  if (c.kind === "image") {
+    return (
+      <div className="fc-ed">
+        <img src={c.url} alt={"Picture for scene " + c.scene} className="fc-ed-video fc-ed-pic" />
+        <div className="fc-ed-row">
+          <NumField id={"fc-dur-" + c.id} label="Show for" value={c.trimOut} min={1} max={30} onChange={(v) => onPatch({ duration: v, trimIn: 0, trimOut: v })} />
+          <span className="hint">Pictures get a slow zoom so they feel alive.</span>
+          {c.include && <button className="fc-btn" onClick={onPreviewFrom}><Film size={13} /> Preview video from here</button>}
+        </div>
+        {voice}
+        {lastRow}
       </div>
     );
   }
@@ -930,20 +636,17 @@ function ClipEditor({ c, onPatch, onRemove, onReplace, onPreviewFrom, prompt }) 
         {c.include && <button className="fc-btn" onClick={onPreviewFrom}><Film size={13} /> Preview video from here</button>}
       </div>
       <div className="fc-ed-row">
-        <Range id={"fc-vol-" + c.id} label="Volume" value={c.vol} min={0} max={2} step={0.05} onChange={(v) => onPatch({ vol: v })} fmt={(v) => Math.round(v * 100) + "%"} />
+        <Range id={"fc-vol-" + c.id} label="Clip sound" value={c.vol} min={0} max={2} step={0.05} onChange={(v) => onPatch({ vol: v })} fmt={(v) => Math.round(v * 100) + "%"} />
       </div>
-      <div className="fc-ed-row">
-        {prompt && <CopyMini text={prompt} label="Copy this scene's video prompt">Copy prompt to remake</CopyMini>}
-        <button className="fc-btn" onClick={() => repRef.current.click()}><Upload size={13} /> Replace clip</button>
-        <button className="fc-btn danger" onClick={onRemove}><Trash size={13} /> Remove</button>
-        <input ref={repRef} type="file" accept="video/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) onReplace(f); }} />
-      </div>
+      {voice}
+      {lastRow}
     </div>
   );
 }
 
-function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onRemove, onReplace, onPreviewFrom, prompt, canUp, canDown }) {
+function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onMoveTo, onRemove, onReplace, onPreviewFrom, prompt, canUp, canDown }) {
   const used = c.include && !c.bad;
+  const chk = used ? readCheck(c) : null;
   const dur = c.bad ? 0 : Math.max(0, c.trimOut - c.trimIn);
   const trimmed = !c.bad && (c.trimIn > 0.05 || c.trimOut < c.duration - 0.05);
   return (
@@ -961,8 +664,22 @@ function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onRemove, onRe
             <span className="fc-title">{c.bad ? "" : info.title}</span>
             {c.alt && <span className="fc-badge">other take</span>}
             {c.mute && <span className="fc-badge">muted</span>}
+            {c.kind === "image" && <span className="fc-badge">picture</span>}
+            {c.voice && <span className="fc-badge">voice</span>}
             {c.bad && <span className="fc-badge bad">{c.bad}</span>}
+            {chk && chk.ok && <span className="fc-badge ok"><Check size={10} /> Claude: looks right</span>}
           </div>
+          {chk && !chk.ok && (
+            <div className="fc-check">
+              {chk.move > 0 && (
+                <button className="fc-fix-btn claude" onClick={() => onMoveTo(chk.move)}>
+                  <Sparkles size={11} /> Claude: this looks like scene {chk.move} — move it there
+                </button>
+              )}
+              {chk.issues.map((x) => <span key={x} className="fc-badge warn">{ISSUES[x]}</span>)}
+              {chk.note && <span className="fc-check-note">“{chk.note}”</span>}
+            </div>
+          )}
           {c.suggest && !c.bad && (
             <button className="fc-fix-btn" onClick={() => onPatch({ trimIn: c.suggest.trimIn, trimOut: c.suggest.trimOut, suggest: null })}
               title={c.suggest.why.join(", ")}>
@@ -975,7 +692,7 @@ function ClipRow({ c, pos, info, open, onToggle, onPatch, onMove, onRemove, onRe
         <div className="fc-acts">
           <button aria-label="Move earlier" disabled={!canUp} onClick={() => onMove(-1)}><ArrowUp size={15} /></button>
           <button aria-label="Move later" disabled={!canDown} onClick={() => onMove(1)}><ArrowDown size={15} /></button>
-          <button aria-label={c.mute ? "Unmute clip" : "Mute clip"} aria-pressed={c.mute} disabled={!!c.bad} onClick={() => onPatch({ mute: !c.mute })}>{c.mute ? <VolumeX size={15} /> : <Volume2 size={15} />}</button>
+          <button aria-label={c.mute ? "Unmute clip" : "Mute clip"} aria-pressed={c.mute} disabled={!!c.bad || c.kind === "image"} onClick={() => onPatch({ mute: !c.mute })}>{c.mute ? <VolumeX size={15} /> : <Volume2 size={15} />}</button>
           <button aria-label={c.include ? "Leave out of the video" : "Use in the video"} aria-pressed={!c.include} disabled={!!c.bad} onClick={() => onPatch({ include: !c.include })}>{c.include ? <Eye size={15} /> : <EyeOff size={15} />}</button>
           <button aria-label="Trim and edit" aria-expanded={open} onClick={onToggle}><Scissors size={15} /></button>
         </div>
@@ -998,12 +715,16 @@ function MarkPreview({ timeline, corner, size, method }) {
       const bg = bc.getContext("2d"), ag = ac.getContext("2d");
       [bg, ag].forEach((g) => { g.fillStyle = "#0D0818"; g.fillRect(0, 0, 480, 270); });
       if (!clip || !v) return;
-      if (v.src !== clip.url) { v.src = clip.url; await once(v, "loadedmetadata", 8000); }
-      v.currentTime = clip.trimIn + (clip.trimOut - clip.trimIn) / 2;
-      await once(v, "seeked", 8000);
-      if (cancelled) return;
+      let src = clip.img;
+      if (clip.kind !== "image") {
+        if (v.src !== clip.url) { v.src = clip.url; await once(v, "loadedmetadata", 8000); }
+        v.currentTime = clip.trimIn + (clip.trimOut - clip.trimIn) / 2;
+        await once(v, "seeked", 8000);
+        src = v;
+      }
+      if (cancelled || !src) return;
       const m = { corner, size, method };
-      const r = drawVideo(bg, v, 480, 270, "contain", null);
+      const r = drawVideo(bg, src, 480, 270, "contain", null);
       const b = r && markBox(r.dx, r.dy, r.dw, r.dh, m, 480, 270);
       if (b) {
         bg.save();
@@ -1011,7 +732,7 @@ function MarkPreview({ timeline, corner, size, method }) {
         bg.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
         bg.restore();
       }
-      drawVideo(ag, v, 480, 270, "contain", m);
+      drawVideo(ag, src, 480, 270, "contain", m);
     })();
     return () => { cancelled = true; };
   }, [clip && clip.id, clip && clip.url, corner, size, method]);
@@ -1035,36 +756,73 @@ function MarkPreview({ timeline, corner, size, method }) {
   );
 }
 
-/* ---- thumbnail maker ---------------------------------------------- */
-function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
+/* ---- thumbnail maker: two versions side by side ------------------------- */
+function ThumbVersion({ id, label, timeline, mark, title, sub, init, chosen, onChoose, canvasRef }) {
   const [clipId, setClipId] = useState("");
-  const [at, setAt] = useState(0.5);
-  const [title, setTitle] = useState(null);
-  const [sub, setSub] = useState(null);
-  const cRef = useRef(null), vRef = useRef(null);
-  const clip = timeline.find((c) => c.id === clipId) || timeline[Math.floor(timeline.length / 3)] || null;
-  const tTitle = title ?? (ek.hi || "");
-  const tSub = sub ?? `${ek.en} Ekadashi Vrat Katha`;
-
-  useEffect(() => {
-    apiRef.current = { blob: () => new Promise((r) => cRef.current ? cRef.current.toBlob(r, "image/jpeg", 0.9) : r(null)) };
-  }, [apiRef]);
+  const [at, setAt] = useState(init.at);
+  const [style, setStyle] = useState(init.style);
+  const vRef = useRef(null);
+  const clip = timeline.find((c) => c.id === clipId) || timeline[Math.min(timeline.length - 1, Math.floor(timeline.length * init.pos))] || null;
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       await loadFonts();
-      const v = vRef.current, c = cRef.current;
+      const v = vRef.current, c = canvasRef.current;
       if (!c) return;
-      if (clip && v) {
+      let src = null;
+      if (clip && clip.kind === "image") src = clip.img;
+      else if (clip && v) {
         if (v.src !== clip.url) { v.src = clip.url; await once(v, "loadedmetadata", 8000); }
         v.currentTime = clip.trimIn + (clip.trimOut - clip.trimIn) * at;
         await once(v, "seeked", 8000);
+        src = v;
       }
-      if (!cancelled) drawThumb(c.getContext("2d"), clip ? v : null, 1280, 720, tTitle, tSub, mark);
+      if (!cancelled) drawThumb(c.getContext("2d"), src, 1280, 720, title, sub, mark, style);
     })();
     return () => { cancelled = true; };
-  }, [clip && clip.id, clip && clip.url, clip && clip.trimIn, clip && clip.trimOut, at, tTitle, tSub, JSON.stringify(mark)]);
+  }, [clip && clip.id, clip && clip.url, clip && clip.trimIn, clip && clip.trimOut, at, title, sub, style, JSON.stringify(mark)]);
+
+  return (
+    <div className={"fc-tv" + (chosen ? " chosen" : "")}>
+      <div className="fc-tv-h">
+        <span className="fc-lbl">{label}</span>
+        <button className={"fc-btn" + (chosen ? " gold" : "")} aria-pressed={chosen} onClick={onChoose}>
+          {chosen ? <><Check size={13} /> Using this one</> : "Use this one"}
+        </button>
+      </div>
+      <canvas ref={canvasRef} width="1280" height="720" aria-label={`Thumbnail ${label}`} onClick={onChoose} />
+      <video ref={vRef} muted playsInline preload="auto" hidden />
+      <Seg label={`${label} look`} value={style} onChange={setStyle} options={THUMB_STYLES} />
+      <div className="fc-tv-row">
+        <label className="cfg-field" htmlFor={`fc-tm-clip-${id}`}><span className="fc-lbl">Picture from</span>
+          <select id={`fc-tm-clip-${id}`} value={clip ? clip.id : ""} onChange={(e) => setClipId(e.target.value)} disabled={!timeline.length}>
+            {!timeline.length && <option value="">Add clips first</option>}
+            {timeline.map((c) => <option key={c.id} value={c.id}>Scene {c.scene}</option>)}
+          </select>
+        </label>
+        <Range id={`fc-tm-at-${id}`} label="Moment" value={at} min={0} max={1} step={0.01} onChange={setAt}
+          fmt={(v) => clip ? fmtSec(clip.trimIn + (clip.trimOut - clip.trimIn) * v) : "—"} />
+      </div>
+    </div>
+  );
+}
+
+function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
+  const [title, setTitle] = useState(null);
+  const [sub, setSub] = useState(null);
+  const [pick, setPick] = useState("a");
+  const aRef = useRef(null), bRef = useRef(null);
+  const tTitle = title ?? (ek.hi || "");
+  const tSub = sub ?? `${ek.en} Ekadashi Vrat Katha`;
+  const blobOf = (ref) => new Promise((r) => (ref.current ? ref.current.toBlob(r, "image/jpeg", 0.9) : r(null)));
+
+  useEffect(() => {
+    apiRef.current = {
+      blob: () => blobOf(pick === "a" ? aRef : bRef),
+      other: () => blobOf(pick === "a" ? bRef : aRef),
+    };
+  }, [apiRef, pick]);
 
   async function save() {
     const blob = await apiRef.current.blob();
@@ -1077,23 +835,23 @@ function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
 
   return (
     <div className="fc-thumbmaker">
-      <canvas ref={cRef} width="1280" height="720" aria-label="Thumbnail preview" />
-      <video ref={vRef} muted playsInline preload="auto" hidden />
+      <div className="fc-tv-pair">
+        <ThumbVersion id="a" label="Version A" timeline={timeline} mark={mark} title={tTitle} sub={tSub}
+          init={{ style: "side", pos: 1 / 3, at: 0.5 }} chosen={pick === "a"} onChoose={() => setPick("a")} canvasRef={aRef} />
+        <ThumbVersion id="b" label="Version B" timeline={timeline} mark={mark} title={tTitle} sub={tSub}
+          init={{ style: "center", pos: 2 / 3, at: 0.5 }} chosen={pick === "b"} onChoose={() => setPick("b")} canvasRef={bRef} />
+      </div>
       <div className="fc-tm-ctrls">
-        <label className="cfg-field" htmlFor="fc-tm-clip"><span className="fc-lbl">Picture from</span>
-          <select id="fc-tm-clip" value={clip ? clip.id : ""} onChange={(e) => setClipId(e.target.value)} disabled={!timeline.length}>
-            {!timeline.length && <option value="">Add clips first</option>}
-            {timeline.map((c) => <option key={c.id} value={c.id}>Scene {c.scene}</option>)}
-          </select>
-        </label>
-        <Range id="fc-tm-at" label="Moment" value={at} min={0} max={1} step={0.01} onChange={setAt} fmt={(v) => clip ? fmtSec(clip.trimIn + (clip.trimOut - clip.trimIn) * v) : "—"} />
         <label className="cfg-field" htmlFor="fc-tm-title"><span className="fc-lbl">Big title</span>
           <input id="fc-tm-title" className="fc-in deva" value={tTitle} onChange={(e) => setTitle(e.target.value)} />
         </label>
         <label className="cfg-field" htmlFor="fc-tm-sub"><span className="fc-lbl">Line under it</span>
           <input id="fc-tm-sub" className="fc-in" value={tSub} onChange={(e) => setSub(e.target.value)} />
         </label>
-        <button className="fc-btn gold" onClick={save}><ImageIcon size={14} /> Save thumbnail (.jpg)</button>
+        <div className="fc-ed-row">
+          <button className="fc-btn gold" onClick={save}><ImageIcon size={14} /> Save version {pick.toUpperCase()} (.jpg)</button>
+          <span className="hint">The upload kit holds both: upload the one you chose, or both under YouTube Studio's <b>Test &amp; compare</b> to let YouTube pick the one people click most.</span>
+        </div>
       </div>
     </div>
   );
@@ -1102,7 +860,7 @@ function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
 /* ================================================================== */
 /*  Final Cut                                                          */
 /* ================================================================== */
-export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
+export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters = [] }) {
   const [clips, setClips] = useState([]);
   const [s, setS] = useState(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
@@ -1116,10 +874,15 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const [msg, setMsg] = useState(null);
   const [kitMsg, setKitMsg] = useState(null);
   const [music, setMusic] = useState(null);
+  const [narration, setNarration] = useState(null);
   const [thumbSaved, setThumbSaved] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [scan, setScan] = useState(null);
   const scanRun = useRef(0);
+  const [canSee, setCanSee] = useState(0);
+  const [checking, setChecking] = useState(null);
+  const [checkMsg, setCheckMsg] = useState(null);
+  const checkCtl = useRef(null);
 
   const canvasRef = useRef(null);
   const monitorRef = useRef(null);
@@ -1127,6 +890,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const runInfo = useRef({});
   const fileRef = useRef(null);
   const musicRef = useRef(null);
+  const narrRef = useRef(null);
   const thumbApi = useRef(null);
   const resultRef = useRef(null);
   const clipsRef = useRef(clips);
@@ -1158,7 +922,62 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
 
   useEffect(() => () => { if (result) URL.revokeObjectURL(result.url); }, [result]);
   useEffect(() => () => { if (music) URL.revokeObjectURL(music.url); }, [music]);
-  useEffect(() => () => { clipsRef.current.forEach((c) => URL.revokeObjectURL(c.url)); if (ctlRef.current) ctlRef.current.stopped = true; scanRun.current++; }, []);
+  useEffect(() => () => {
+    clipsRef.current.forEach((c) => URL.revokeObjectURL(c.url));
+    if (ctlRef.current) ctlRef.current.stopped = true;
+    scanRun.current++;
+    if (checkCtl.current) checkCtl.current.abort();
+  }, []);
+  useEffect(() => { let on = true; claudeCanSee().then((n) => { if (on) setCanSee(n); }); return () => { on = false; }; }, []);
+
+  /** Claude looks at a frame of every clip: is it the scene it's placed as, and does anything look wrong? */
+  async function runCheck() {
+    const list = timeline.slice();
+    if (!list.length || checking) return;
+    const ctl = new AbortController();
+    checkCtl.current = ctl;
+    setCheckMsg(null);
+    setChecking({ done: 0, total: list.length });
+    try {
+      await checkClips({
+        clips: list, board, chars: characters, ek, signal: ctl.signal,
+        onBatch: (res, done, total) => {
+          setClips((all) => all.map((c) => (res[c.id] && res[c.id].url === c.url ? { ...c, check: res[c.id] } : c)));
+          setChecking({ done, total });
+        },
+      });
+    } catch (e) {
+      if (!ctl.signal.aborted) setCheckMsg({ kind: "err", text: `Claude's check stopped: ${e.message}.` });
+    } finally {
+      if (checkCtl.current === ctl) checkCtl.current = null;
+      setChecking(null);
+    }
+  }
+  function stopCheck() { if (checkCtl.current) checkCtl.current.abort(); }
+
+  /** Put a clip on scene n; the clip that was there takes this clip's old place. */
+  function moveTo(id, n) {
+    setClips((all) => {
+      const me = all.find((c) => c.id === id);
+      if (!me || me.scene === n) return all;
+      const other = all.find((c) => c.id !== id && c.include && !c.bad && c.scene === n);
+      return all.map((c) => (c.id === id ? { ...c, scene: n } : other && c.id === other.id ? { ...c, scene: me.scene } : c));
+    });
+  }
+  /** Every move Claude suggests, one after another (swaps settle chains and cycles). */
+  function applyMoves() {
+    setClips((all) => {
+      let list = all;
+      for (const c0 of all) {
+        const c = list.find((x) => x.id === c0.id);
+        const k = c && c.include && !c.bad ? readCheck(c) : null;
+        if (!k || !k.move) continue;
+        const other = list.find((x) => x.id !== c.id && x.include && !x.bad && x.scene === k.move);
+        list = list.map((x) => (x.id === c.id ? { ...x, scene: k.move } : other && x.id === other.id ? { ...x, scene: c.scene } : x));
+      }
+      return list;
+    });
+  }
 
   /** Look for black, frozen or glitchy frames at each clip's start and end; offer a trim. */
   async function checkEdges(list) {
@@ -1201,6 +1020,20 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   const hasSubs = tl.parts.some((p) => p.kind === "clip" && (p.hi || p.en));
   const fmt = FORMATS[s.res] || FORMATS["1080"];
   const mark = s.markOn ? { corner: s.markCorner, size: s.markSize, method: s.markMethod } : null;
+  const narr = narration ? { ...narration, offset: s.narrOffset, vol: s.narrVol } : null;
+  const overlays = {
+    mantra: s.mantraOn && (s.mantraText || "").trim() ? { text: s.mantraText.trim(), pos: s.mantraPos } : null,
+    chapters: s.chapterTitles && chapters.length ? chapters : null,
+  };
+  const [fastOk, setFastOk] = useState(null);
+  useEffect(() => { let on = true; fastExportReady(fmt).then((ok) => { if (on) setFastOk(ok); }); return () => { on = false; }; }, [fmt]);
+  const [fastShortOk, setFastShortOk] = useState(null);
+  useEffect(() => { let on = true; fastExportReady(FORMATS.short).then((ok) => { if (on) setFastShortOk(ok); }); return () => { on = false; }; }, []);
+
+  // Claude's check, summed up
+  const checked = timeline.map((c) => ({ c, k: readCheck(c) })).filter((x) => x.k);
+  const toMove = checked.filter((x) => x.k.move);
+  const flawed = checked.filter((x) => x.k.issues.length);
 
   // scene checks
   const used = timeline.map((c) => c.scene);
@@ -1216,7 +1049,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   async function addFiles(fileList) {
     setImportMsg(null);
     const all = [...(fileList || [])];
-    const files = all.filter((f) => !isZip(f) && ((f.type || "").startsWith("video/") || videoType(f.name)));
+    const files = all.filter((f) => !isZip(f) && ((f.type || "").startsWith("video/") || videoType(f.name) || isPicture(f)));
     // a .zip of clips: take the videos out of it
     const zipNotes = [];
     for (const z of all.filter(isZip)) {
@@ -1234,7 +1067,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     if (!files.length) {
       setImportMsg(zipNotes.length
         ? `No clips added — ${zipNotes.join("; ")}.`
-        : "Those files aren't videos. Choose the .mp4 clips you downloaded from your video tool, or a .zip of them.");
+        : "Those files aren't videos or pictures. Choose the .mp4 clips you downloaded from your video tool, or a .zip of them.");
       return;
     }
     const have = new Set(clipsRef.current.map((c) => c.name + "|" + c.size));
@@ -1247,13 +1080,15 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     const worker = async () => {
       while (idx < fresh.length) {
         const f = fresh[idx++];
-        const info = await probeFile(f);
-        const saved = edits()[f.name + "|" + f.size];
-        const dur = info.duration || 0;
+        const pic = isPicture(f);
+        const info = pic ? await probeImage(f) : await probeFile(f);
+        const saved = pic ? null : edits()[f.name + "|" + f.size];
+        const dur = pic ? s.stillDur : info.duration || 0;
         const tin = saved ? clamp(saved.trimIn || 0, 0, Math.max(0, dur - 0.5)) : 0;
         const tout = saved ? clamp(saved.trimOut || dur, tin + 0.5, dur) : dur;
         out.push({
-          id: uid(), name: f.name, size: f.size, lastModified: f.lastModified || 0,
+          id: uid(), name: f.name, size: f.size, lastModified: f.lastModified || 0, file: f,
+          kind: pic ? "image" : "video", img: info.img || null, voice: null,
           url: info.url, duration: dur, width: info.width, height: info.height, thumb: info.thumb || null,
           bad: info.bad || false, detected: detectScene(f.name), scene: 0,
           trimIn: info.bad ? 0 : tin, trimOut: info.bad ? 0 : tout,
@@ -1291,7 +1126,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     if (bad) notes.push(`${bad} can't be played in this browser`);
     if (notes.length) setImportMsg(`Added ${out.length - bad} clip${out.length - bad === 1 ? "" : "s"} (${notes.join("; ")}).`);
     // new clips with no trims yet: check their edges in the background
-    checkEdges(out.filter((c) => !c.bad && c.trimIn === 0 && c.trimOut >= c.duration - 0.05));
+    checkEdges(out.filter((c) => !c.bad && c.kind !== "image" && c.trimIn === 0 && c.trimOut >= c.duration - 0.05));
   }
 
   function reorder(order) {
@@ -1331,14 +1166,17 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   }
 
   async function replace(id, f) {
-    const info = await probeFile(f);
+    const pic = isPicture(f);
+    const info = pic ? await probeImage(f) : await probeFile(f);
+    const dur = pic ? s.stillDur : info.duration || 0;
     setClips((all) => all.map((c) => {
       if (c.id !== id) return c;
       URL.revokeObjectURL(c.url);
       return {
-        ...c, name: f.name, size: f.size, lastModified: f.lastModified || 0, url: info.url,
-        duration: info.duration || 0, width: info.width, height: info.height, thumb: info.thumb || null,
-        bad: info.bad || false, trimIn: 0, trimOut: info.duration || 0, include: !info.bad, alt: false,
+        ...c, name: f.name, size: f.size, lastModified: f.lastModified || 0, url: info.url, file: f,
+        kind: pic ? "image" : "video", img: info.img || null, suggest: null, check: null,
+        duration: dur, width: info.width, height: info.height, thumb: info.thumb || null,
+        bad: info.bad || false, trimIn: 0, trimOut: dur, include: !info.bad, alt: false,
       };
     }));
   }
@@ -1360,23 +1198,36 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
   }
 
   /* ---- preview / export ------------------------------------------- */
-  async function startRun(kind, fromPart = 0) {
+  /** What to play or export: the main video, or a Short (its own clips, size, canvas and result). */
+  function mainPlan() {
+    return {
+      who: "main", canvas: canvasRef.current, monitor: monitorRef.current, parts: tl.parts, total: tl.total, f: fmt,
+      ov: overlays, subs: s.subs !== "off", fit: s.fit, onResult: setResult, onMsg: setMsg, what: "video", fastOk,
+    };
+  }
+
+  async function startRun(kind, fromPart = 0, plan = mainPlan()) {
     if (run) return;
-    if (!timeline.length) { setMsg({ kind: "err", text: "Add your clips first (step 1 above)." }); return; }
-    const canvas = canvasRef.current;
-    canvas.width = fmt.w; canvas.height = fmt.h;
+    const say = plan.onMsg;
+    if (!plan.parts.some((p) => p.kind === "clip")) { say({ kind: "err", text: plan.who === "main" ? "Add your clips first (step 1 above)." : "Pick some scenes for the Short first." }); return; }
+    const canvas = plan.canvas;
+    canvas.width = plan.f.w; canvas.height = plan.f.h;
+    if (kind === "export" && s.exportMode !== "realtime" && plan.fastOk) {
+      plan.onResult(null);
+      return runFast(plan);
+    }
     let mime = null;
     if (kind === "export") {
       mime = pickMime();
-      if (!mime || !canvas.captureStream) { setMsg({ kind: "err", text: "This browser can't record video. Open the studio in Chrome on a computer or an Android phone." }); return; }
+      if (!mime || !canvas.captureStream) { say({ kind: "err", text: "This browser can't record video. Open the studio in Chrome on a computer or an Android phone." }); return; }
     }
-    if (monitorRef.current && fromPart > 0) monitorRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (plan.monitor && fromPart > 0) plan.monitor.scrollIntoView({ behavior: "smooth", block: "center" });
     const ctl = { stopped: false, seekBy: 0 };
     ctlRef.current = ctl;
-    setMsg(null);
-    const start = tl.parts[fromPart] ? tl.parts[fromPart].start : 0;
-    runInfo.current = { t: start, total: tl.total, start };
-    setRun({ kind });
+    say(null);
+    const start = plan.parts[fromPart] ? plan.parts[fromPart].start : 0;
+    runInfo.current = { t: start, total: plan.total, start };
+    setRun({ kind, who: plan.who });
     let ctx = null, rec = null, wake = null, vStream = null;
     try {
       await loadFonts();
@@ -1391,7 +1242,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
         out.connect(dest);
         vStream = canvas.captureStream(30);
         const stream = new MediaStream([...vStream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
-        try { rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: fmt.vbps, audioBitsPerSecond: 192000 }); }
+        try { rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: plan.f.vbps, audioBitsPerSecond: 192000 }); }
         catch { rec = new MediaRecorder(stream, { mimeType: mime }); }
         rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
         stopped = new Promise((r) => { rec.onstop = r; });
@@ -1401,8 +1252,9 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
         out.connect(ctx.destination);
       }
       const why = await playTimeline({
-        canvas, parts: tl.parts, total: tl.total, from: fromPart, ctx, out,
-        music, musicVol: s.musicVol, leveler: s.leveler, subs: s.subs !== "off", fit: s.fit, mark, ctl,
+        canvas, parts: plan.parts, total: plan.total, from: fromPart, ctx, out,
+        music, musicVol: s.musicVol, leveler: s.leveler, subs: plan.subs, fit: plan.fit, mark, ctl,
+        overlays: plan.ov, narration: plan.who === "main" ? narr : null, duck: s.duck, underVoice: s.underVoice,
         onTick: (t) => { runInfo.current = { ...runInfo.current, t }; },
       });
       if (rec) {
@@ -1412,11 +1264,11 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
       if (kind === "export" && why === "done") {
         const type = mime.split(";")[0];
         const blob = new Blob(chunks, { type });
-        setResult({ url: URL.createObjectURL(blob), blob, size: blob.size, ext: type.includes("mp4") ? "mp4" : "webm", dur: tl.total, label: fmt.label });
-        setMsg({ kind: "ok", text: "Your video is ready. Watch it below, then save it." });
+        plan.onResult({ url: URL.createObjectURL(blob), blob, size: blob.size, ext: type.includes("mp4") ? "mp4" : "webm", dur: plan.total, label: plan.f.label });
+        say({ kind: "ok", text: `Your ${plan.what} is ready. Watch it below, then save it.` });
       }
     } catch (e) {
-      setMsg({ kind: "err", text: `Couldn't ${kind === "export" ? "export" : "play the preview"}: ${(e && e.message) || e}` });
+      say({ kind: "err", text: `Couldn't ${kind === "export" ? "export" : "play the preview"}: ${(e && e.message) || e}` });
       try { if (rec && rec.state !== "inactive") rec.stop(); } catch {}
     } finally {
       try { if (vStream) vStream.getTracks().forEach((t) => t.stop()); } catch {}
@@ -1425,8 +1277,46 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
       setRun(null);
     }
   }
+  /** Fast export (WebCodecs): the finished file, several times faster than playing it through. */
+  async function runFast(plan) {
+    const { parts, total, f, ov, onResult, what } = plan;
+    const say = plan.onMsg;
+    const ctl = { stopped: false, seekBy: 0 };
+    ctlRef.current = ctl;
+    say(null);
+    runInfo.current = { t: 0, total, start: 0, stage: "sound" };
+    setRun({ kind: "export", fast: true, who: plan.who });
+    const started = performance.now();
+    const mon = plan.canvas;
+    if (mon) { mon.width = f.w; mon.height = f.h; }
+    let wake = null;
+    try {
+      try { if (navigator.wakeLock) wake = await navigator.wakeLock.request("screen"); } catch {}
+      await loadFonts();
+      const res = await fastExport({
+        parts, total, fmt: f, fit: plan.fit, mark, subs: plan.subs, overlays: ov,
+        sound: { music, musicVol: s.musicVol, leveler: s.leveler, narration: plan.who === "main" ? narr : null, duck: s.duck, underVoice: s.underVoice },
+        ctl,
+        onProgress: ({ stage, t, frame }) => {
+          const secs = (performance.now() - started) / 1000;
+          runInfo.current = { ...runInfo.current, stage, t, speed: stage === "video" && secs > 1 ? t / secs : 0 };
+          if (frame && mon) { try { mon.getContext("2d").drawImage(frame, 0, 0, mon.width, mon.height); } catch {} }
+        },
+      });
+      if (!res) return;
+      const secs = (performance.now() - started) / 1000;
+      onResult({ url: URL.createObjectURL(res.blob), blob: res.blob, size: res.blob.size, ext: "mp4", dur: total, label: f.label, secs, codec: res.codec });
+      say({ kind: "ok", text: `Your ${what} is ready, made in ${fmtClock(secs)}. Watch it below, then save it.` });
+    } catch (e) {
+      say({ kind: "err", text: `The fast export stopped (${(e && e.message) || e}). Try again, or set Export to Real-time.` });
+    } finally {
+      try { if (wake) wake.release(); } catch {}
+      setRun(null);
+    }
+  }
   function stopRun() { if (ctlRef.current) ctlRef.current.stopped = true; }
   function seekRun(d) { if (ctlRef.current && run && run.kind === "preview") ctlRef.current.seekBy += d; }
+  const mainRun = !!run && run.who !== "short";
   function skipResult(d) {
     const v = resultRef.current;
     if (!v) return;
@@ -1494,6 +1384,8 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
     try {
       const tb = thumbApi.current && (await thumbApi.current.blob());
       if (tb) files.push({ name: `${name}-thumbnail.jpg`, data: new Uint8Array(await tb.arrayBuffer()) });
+      const t2 = thumbApi.current && (await thumbApi.current.other());
+      if (t2) files.push({ name: `${name}-thumbnail-2.jpg`, data: new Uint8Array(await t2.arrayBuffer()) });
     } catch {}
     try {
       const r = await saveFile(`${name}-upload-kit.zip`, makeZip(files));
@@ -1545,9 +1437,9 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
         >
           <Upload size={clips.length ? 18 : 26} />
           <b>{importing ? (importing.label || `Opening clips… ${importing.done} of ${importing.total}`) : clips.length ? "Add more clips" : "Choose all your scene clips"}</b>
-          {!clips.length && <span>Select every video at once, or one .zip that holds them (or drop them here). Files named with a scene number, like “scene 12.mp4”, go straight to their place; otherwise they're ordered by when you downloaded them.</span>}
+          {!clips.length && <span>Select every video at once (pictures work too), or one .zip that holds them (or drop them here). Files named with a scene number, like “scene 12.mp4”, go straight to their place; otherwise they're ordered by when you downloaded them.</span>}
         </label>
-        <input id="fc-files" ref={fileRef} type="file" accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,.zip,application/zip,application/x-zip-compressed" multiple hidden
+        <input id="fc-files" ref={fileRef} type="file" accept="video/*,.mp4,.mov,.webm,.m4v,.mkv,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,.zip,application/zip,application/x-zip-compressed" multiple hidden
           onChange={(e) => { const f = e.target.files; addFiles(f); e.target.value = ""; }} />
         {importMsg && <p className="fc-note">{importMsg}</p>}
 
@@ -1608,8 +1500,34 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
               <NumField id="fc-bulk-in" label="From start" value={s.bulkIn} min={0} max={3} onChange={(v) => set("bulkIn", v)} />
               <NumField id="fc-bulk-out" label="From end" value={s.bulkOut} min={0} max={3} onChange={(v) => set("bulkOut", v)} />
               <button className="fc-btn" onClick={applyBulk}>Apply to all clips</button>
-              <button className="fc-btn" onClick={() => checkEdges(usable)} disabled={!!scan}><RefreshCw size={13} /> Check edges again</button>
+              {clips.some((c) => c.kind === "image") && (
+                <>
+                  <NumField id="fc-still" label="Pictures show for" value={s.stillDur} min={1} max={30} onChange={(v) => set("stillDur", v)} />
+                  <button className="fc-btn" onClick={() => setClips((all) => all.map((c) => (c.kind === "image" ? { ...c, duration: s.stillDur, trimIn: 0, trimOut: s.stillDur } : c)))}>Apply to all pictures</button>
+                </>
+              )}
+              <button className="fc-btn" onClick={() => checkEdges(usable.filter((c) => c.kind !== "image"))} disabled={!!scan}><RefreshCw size={13} /> Check edges again</button>
             </div>
+
+            {canSee > 0 && timeline.length > 0 && (
+              <div className={"fc-alert fc-claude" + (toMove.length || flawed.length ? "" : " calm")}>
+                <Sparkles size={15} />
+                <div>
+                  {checking
+                    ? <div><b>Claude is looking at your clips…</b> {checking.done} of {checking.total}. One picture from each clip is sent to Claude with the storyboard{characters.length ? " and the character sheet" : ""}; the clips stay on your device.</div>
+                    : checked.length
+                      ? <div>Claude looked at {checked.length} clip{checked.length > 1 ? "s" : ""}: {toMove.length ? <b>{toMove.length} may be in the wrong place</b> : "all match their scenes"}{flawed.length ? <>, <b>{flawed.length} {flawed.length > 1 ? "have" : "has"} something to fix</b> (marked below)</> : ""}.</div>
+                      : <div>Let Claude check that every clip shows its scene{characters.length ? ", that the characters look the same as on the character sheet," : ""} and that nothing looks broken. It looks at one picture from each clip.</div>}
+                  {checkMsg && <div className="err">{checkMsg.text}</div>}
+                  <div className="fc-ed-row fc-fix-acts">
+                    {checking
+                      ? <button className="fc-btn" onClick={stopCheck}><Square size={11} /> Stop</button>
+                      : <button className="fc-btn gold" onClick={runCheck}><Sparkles size={13} /> {checked.length ? "Check again" : "Claude checks the clips"}</button>}
+                    {!checking && toMove.length > 0 && <button className="fc-btn" onClick={applyMoves}>Move all {toMove.length} to their scenes</button>}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="fc-list">
               {ordered.map((c) => {
@@ -1619,7 +1537,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
                 return (
                   <ClipRow key={c.id} c={c} pos={p} info={texts(c.scene)} open={openId === c.id}
                     onToggle={() => setOpenId(openId === c.id ? null : c.id)}
-                    onPatch={(o) => patch(c.id, o)} onMove={(d) => move(c.id, d)}
+                    onPatch={(o) => patch(c.id, o)} onMove={(d) => move(c.id, d)} onMoveTo={(n) => moveTo(c.id, n)}
                     onRemove={() => remove(c.id)} onReplace={(f) => replace(c.id, f)}
                     onPreviewFrom={() => startRun("preview", introIdx + timeline.indexOf(c))}
                     prompt={promptFor ? promptFor(c.scene) : ""}
@@ -1695,11 +1613,54 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
                 <button className="fc-btn" onClick={() => musicRef.current.click()}><Upload size={13} /> Choose a music file</button>
               </>
             )}
-            <input ref={musicRef} type="file" accept="audio/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) setMusic({ name: f.name, url: URL.createObjectURL(f) }); }} />
+            <input ref={musicRef} type="file" accept="audio/*" hidden onChange={(e) => { const f = e.target.files[0]; e.target.value = ""; if (f) setMusic({ name: f.name, url: URL.createObjectURL(f), file: f }); }} />
           </div>
           <div className="fc-card-opt">
             <label className="fc-check" htmlFor="fc-level"><input id="fc-level" type="checkbox" checked={s.leveler} onChange={(e) => set("leveler", e.target.checked)} /> Even out loudness</label>
             <span className="hint">AI clips come out louder or softer from scene to scene. This keeps the voice at one level.</span>
+          </div>
+          <div className="fc-card-opt">
+            <span className="fc-check"><Mic size={15} /> Voiceover</span>
+            {narration ? (
+              <>
+                <span className="fc-file">{narration.name} · {fmtClock(narration.duration)}</span>
+                <Range id="fc-narr-off" label="Starts at" value={s.narrOffset} min={0} max={Math.max(10, Math.round(tl.total))} step={0.5} onChange={(v) => set("narrOffset", v)} fmt={fmtSec} />
+                <Range id="fc-narr-vol" label="Volume" value={s.narrVol} min={0} max={2} step={0.05} onChange={(v) => set("narrVol", v)} fmt={(v) => Math.round(v * 100) + "%"} />
+                <button className="fc-btn" onClick={() => setNarration(null)}><X size={13} /> Remove voiceover</button>
+              </>
+            ) : (
+              <>
+                <span className="hint">One recording for the whole video, for example you reading the dub script. A single scene can also get its own voice: open the clip and add a voice file.</span>
+                <button className="fc-btn" onClick={() => narrRef.current.click()}><Upload size={13} /> Choose a voiceover file</button>
+              </>
+            )}
+            <label className="fc-check" htmlFor="fc-duck"><input id="fc-duck" type="checkbox" checked={s.duck} onChange={(e) => set("duck", e.target.checked)} /> Lower music and clip sound while a voice speaks</label>
+            {s.duck && <Range id="fc-under" label="Clip sound under a voice" value={s.underVoice} min={0} max={1} step={0.05} onChange={(v) => set("underVoice", v)} fmt={(v) => Math.round(v * 100) + "%"} />}
+            <input ref={narrRef} type="file" accept="audio/*" hidden onChange={async (e) => {
+              const f = e.target.files[0]; e.target.value = "";
+              if (!f) return;
+              const a = await probeAudio(f);
+              if (a) setNarration(a); else setMsg({ kind: "err", text: "That sound file can't be played here. Try an .mp3, .m4a or .wav file." });
+            }} />
+          </div>
+          <div className="fc-card-opt">
+            <span className="fc-check"><ScrollText size={15} /> Words on screen</span>
+            <label className="fc-check" htmlFor="fc-mantra"><input id="fc-mantra" type="checkbox" checked={s.mantraOn} onChange={(e) => set("mantraOn", e.target.checked)} /> Mantra line</label>
+            {s.mantraOn && (
+              <>
+                <input id="fc-mantra-t" className="fc-in deva" aria-label="Mantra text" value={s.mantraText} onChange={(e) => set("mantraText", e.target.value)} />
+                <Seg label="Mantra position" value={s.mantraPos} onChange={(v) => set("mantraPos", v)} options={[{ v: "top", l: "Top" }, { v: "bottom", l: "Bottom" }]} />
+              </>
+            )}
+            <label className="fc-check" htmlFor="fc-chap"><input id="fc-chap" type="checkbox" checked={s.chapterTitles} onChange={(e) => set("chapterTitles", e.target.checked)} /> Chapter titles as each chapter starts</label>
+            <label className="fc-check" htmlFor="fc-shloka"><input id="fc-shloka" type="checkbox" checked={s.shlokaOn} onChange={(e) => set("shlokaOn", e.target.checked)} /> Shloka card after the title card</label>
+            {s.shlokaOn && (
+              <>
+                <textarea id="fc-shloka-t" className="fc-in deva" rows={3} aria-label="Shloka" placeholder="The shloka, one line per row" value={s.shlokaText} onChange={(e) => set("shlokaText", e.target.value)} />
+                <input id="fc-shloka-m" className="fc-in" aria-label="Meaning" placeholder="Its meaning (shown smaller)" value={s.shlokaMeaning} onChange={(e) => set("shlokaMeaning", e.target.value)} />
+                <Range id="fc-shloka-d" label="Shows for" value={s.shlokaDur} min={3} max={12} step={0.5} onChange={(v) => set("shlokaDur", v)} fmt={fmtSec} />
+              </>
+            )}
           </div>
           <div className="fc-card-opt fc-wide">
             <label className="fc-check" htmlFor="fc-mark"><input id="fc-mark" type="checkbox" checked={s.markOn} onChange={(e) => set("markOn", e.target.checked)} /> Hide a logo in the corner</label>
@@ -1732,18 +1693,35 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
         <div className="fc-runrow">
           {!run && <button className="fc-btn" onClick={() => startRun("preview")} disabled={!timeline.length}><Play size={13} /> Preview</button>}
           {!run && <button className="fc-btn gold" onClick={() => startRun("export")} disabled={!timeline.length}><Film size={14} /> Export video</button>}
-          {run && <button className="fc-btn danger" onClick={stopRun}><Square size={12} /> Stop {run.kind === "export" ? "export" : "preview"}</button>}
-          {run && run.kind === "preview" && <Skips label="Skip in the preview" onSkip={seekRun} />}
-          {run && <RunClock infoRef={runInfo} running={!!run} />}
+          {mainRun && <button className="fc-btn danger" onClick={stopRun}><Square size={12} /> Stop {run.kind === "export" ? "export" : "preview"}</button>}
+          {mainRun && run.kind === "preview" && <Skips label="Skip in the preview" onSkip={seekRun} />}
+          {mainRun && <RunClock infoRef={runInfo} running={!!run} />}
+          {run && !mainRun && <span className="hint">Making the Short below…</span>}
         </div>
-        {run && run.kind === "export" && <p className="fc-note"><b>Recording…</b> The sound is recorded into the file, not played aloud. Export plays the video once in real time, so a {fmtClock(tl.total)} video takes about {Math.max(1, Math.round(tl.total / 60))} minute{tl.total >= 90 ? "s" : ""}. Keep this screen open and in front until it finishes.</p>}
-        {!run && timeline.length > 0 && !result && <p className="fc-note">Export records in real time — about {Math.max(1, Math.round(tl.total / 60))} min for this video. Watch the preview first to check the order.</p>}
+        {!run && (
+          <div className="fc-export-mode">
+            <span className="fc-lbl">Export</span>
+            <Seg label="Export method" value={fastOk === false ? "realtime" : s.exportMode} onChange={(v) => set("exportMode", v)}
+              options={[{ v: "fast", l: "Fast", disabled: fastOk === false }, { v: "realtime", l: "Real-time" }]} />
+          </div>
+        )}
+        {mainRun && run.fast && <p className="fc-note"><b>Exporting…</b> The video is being built frame by frame, faster than playing it. You can keep using the page; keep it open until it finishes.</p>}
+        {mainRun && run.kind === "export" && !run.fast && <p className="fc-note"><b>Recording…</b> The sound is recorded into the file, not played aloud. Export plays the video once in real time, so a {fmtClock(tl.total)} video takes about {Math.max(1, Math.round(tl.total / 60))} minute{tl.total >= 90 ? "s" : ""}. Keep this screen open and in front until it finishes.</p>}
+        {!run && timeline.length > 0 && !result && (
+          <p className="fc-note">
+            {fastOk === false
+              ? <>This browser can't use fast export, so the video is recorded in real time — about {Math.max(1, Math.round(tl.total / 60))} min for this video. Chrome or Edge can export much faster.</>
+              : s.exportMode === "fast"
+                ? <>Fast export builds the file several times faster than real time, as an .mp4 that plays everywhere. Watch the preview first to check the order.</>
+                : <>Real-time export plays the video once while recording — about {Math.max(1, Math.round(tl.total / 60))} min for this video.</>}
+          </p>
+        )}
         {msg && <p className={msg.kind === "err" ? "err" : "fc-ok"}>{msg.text}</p>}
         {result && (
           <div className="fc-result">
             <video ref={resultRef} src={result.url} controls playsInline />
             <Skips label="Skip in your video" onSkip={skipResult} />
-            <span className="fc-result-meta">{result.label} · {fmtClock(result.dur)} · {fmtMB(result.size)} · .{result.ext}{result.ext === "webm" ? " (YouTube accepts WebM)" : ""}</span>
+            <span className="fc-result-meta">{result.label} · {fmtClock(result.dur)} · {fmtMB(result.size)} · .{result.ext}{result.ext === "webm" ? " (YouTube accepts WebM)" : ""}{result.secs ? ` · made in ${fmtClock(result.secs)}` : ""}</span>
             <div className="fc-ed-row">
               <button className="fc-btn gold" onClick={saveVideo}><Download size={14} /> Save video (.{result.ext})</button>
             </div>
@@ -1774,7 +1752,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
 
           <div className="fc-ed-row">
             <button className="fc-btn gold" onClick={saveKit}><Package size={14} /> Save upload kit (.zip)</button>
-            <span className="hint">Title, description, tags{hasSubs ? ", Hindi + English .srt" : ""} and the thumbnail in one file.</span>
+            <span className="hint">Title, description, tags{hasSubs ? ", Hindi + English .srt" : ""} and both thumbnails (yours first) in one file.</span>
           </div>
           {kitMsg && <p className={kitMsg.kind === "err" ? "err" : "fc-ok"}>{kitMsg.text}</p>}
           <ol className="fc-steps">
@@ -1785,6 +1763,14 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor }) {
             <li>Paste the tags under <b>Show more → Tags</b>, then publish.</li>
           </ol>
         </div>
+      </section>
+
+      {/* 5 — a Short from the same clips */}
+      <section className="card" aria-labelledby="fc-h5">
+        <div className="section-h" id="fc-h5"><Film size={18} /><span>5 · YouTube Short</span><span className="section-sub">a vertical teaser from the same clips · hook line · end card</span></div>
+        <ShortMaker timeline={timeline} texts={texts} sett={sett} ek={ek} board={board} hasText={hasText} overlays={overlays}
+          slug={fileSlug(ek)}
+          engine={{ run, start: startRun, stop: stopRun, seek: seekRun, runInfo, fastOk: fastShortOk, mark }} />
       </section>
     </div>
   );
@@ -1903,6 +1889,13 @@ const FC_CSS = `
 .fc-prog span{display:block; height:100%; background:linear-gradient(90deg,#F3D07E,#E6AE37); transition:width .25s linear;}
 .fc-result{margin-top:12px; display:flex; flex-direction:column; gap:10px; background:rgba(63,163,91,.08); border:1px solid rgba(127,227,164,.3); border-radius:12px; padding:12px;}
 .fc-result video{width:100%; border-radius:10px; background:#000; max-height:420px;}
+.fc-voice{display:flex; flex-direction:column; gap:6px; padding:9px 10px; border-radius:10px; background:rgba(15,9,28,.4); border:1px solid rgba(230,174,55,.14);}
+.fc-voice .fc-lbl{display:inline-flex; align-items:center; gap:6px;}
+.fc-voice-player{width:100%; max-width:420px; height:36px;}
+.fc-ed-pic{object-fit:contain;}
+.fc-export-mode{display:flex; align-items:center; gap:10px; margin-top:10px; max-width:360px;}
+.fc-export-mode .seg{flex:1;}
+textarea.fc-in{resize:vertical; line-height:1.5;}
 .fc-result-meta{font-size:12.5px; color:#BFE8C9; font-variant-numeric:tabular-nums;}
 .fc-ok{margin:10px 0 0; background:rgba(63,163,91,.12); border:1px solid rgba(127,227,164,.35); color:#CFEFD8; padding:9px 12px; border-radius:11px; font-size:13px;}
 
@@ -1911,20 +1904,70 @@ const FC_CSS = `
 .fc-chapters{margin:0; padding:10px 12px; background:rgba(12,7,22,.55); border:1px solid rgba(230,174,55,.16); border-radius:10px; font-size:12.5px; line-height:1.7; color:#E3D8BC; font-family:var(--f-hi); white-space:pre-wrap; word-break:break-word; max-height:300px; overflow-y:auto;}
 .fc-sub-h{font-family:var(--f-display); font-weight:400; font-size:17px; color:var(--gold-soft); margin:8px 0 0; display:flex; align-items:center; gap:8px;}
 .fc-sub-h svg{color:var(--gold);}
-.fc-thumbmaker{display:grid; grid-template-columns:minmax(0,1.35fr) minmax(0,1fr); gap:14px; align-items:start;}
-.fc-thumbmaker canvas{width:100%; height:auto; aspect-ratio:16/9; border-radius:10px; border:1px solid rgba(230,174,55,.25); display:block; background:#150D28;}
+.fc-thumbmaker{display:flex; flex-direction:column; gap:12px;}
+.fc-thumbmaker .fc-tm-ctrls{display:grid; grid-template-columns:1fr 1fr; gap:10px;}
+.fc-thumbmaker .fc-tm-ctrls .fc-ed-row{grid-column:1 / -1;}
+.fc-thumbmaker canvas{width:100%; height:auto; aspect-ratio:16/9; border-radius:10px; border:1px solid rgba(230,174,55,.25); display:block; background:#150D28; cursor:pointer;}
+.fc-tv-pair{display:grid; grid-template-columns:1fr 1fr; gap:12px; min-width:0;}
+.fc-tv{display:flex; flex-direction:column; gap:8px; min-width:0; padding:10px; border-radius:12px; border:1px solid rgba(230,174,55,.14); background:rgba(15,9,28,.35);}
+.fc-tv.chosen{border-color:var(--gold); box-shadow:0 0 0 1px rgba(230,174,55,.35);}
+.fc-tv-h{display:flex; align-items:center; justify-content:space-between; gap:8px;}
+.fc-tv-row{display:grid; grid-template-columns:auto minmax(0,1fr); gap:10px; align-items:end;}
+.fc-tv .cfg-field{margin:0;}
+.fc-tv select{background:rgba(15,9,28,.6); border:1px solid rgba(230,174,55,.2); border-radius:9px; color:#EDE2C8; font-size:13px; padding:8px 10px;}
+.fc-tv .seg{flex-wrap:wrap;}
 .fc-tm-ctrls{display:flex; flex-direction:column; gap:10px; min-width:0;}
 .fc-tm-ctrls .cfg-field{margin:0;}
 .fc-tm-ctrls select{background:rgba(15,9,28,.6); border:1px solid rgba(230,174,55,.2); border-radius:9px; color:#EDE2C8; font-size:13px; padding:8px 10px; width:100%;}
 .fc-steps{margin:4px 0 0; padding-left:20px; font-size:13px; color:#CFC2A6; line-height:1.7;}
 .fc-steps b{color:var(--gold-soft); font-weight:600;}
 
+/* Claude's clip check */
+.fc-claude{margin:10px 0 4px; background:rgba(138,92,192,.1); border-color:rgba(138,92,192,.38);}
+.fc-claude > svg{color:var(--plum-soft);}
+.fc-claude.calm{background:rgba(15,9,28,.4); border-color:rgba(138,92,192,.25);}
+.fc-claude .err{margin:6px 0 0;}
+.fc-check{display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-top:4px;}
+.fc-check .fc-fix-btn{margin-top:0;}
+.fc-fix-btn.claude{border-color:rgba(138,92,192,.55); background:rgba(138,92,192,.18); color:#E5D4FA;}
+.fc-fix-btn.claude:hover{background:rgba(138,92,192,.3);}
+.fc-badge.warn{background:rgba(219,91,34,.14); border-color:rgba(219,91,34,.42); color:#F6D2BC; text-transform:none; letter-spacing:0;}
+.fc-badge.ok{display:inline-flex; align-items:center; gap:3px; background:rgba(63,163,91,.14); border-color:rgba(127,227,164,.38); color:#BFE8C9; text-transform:none; letter-spacing:0;}
+.fc-check-note{font-size:11.5px; color:#A99B7E; font-style:italic;}
+
+/* Shorts maker */
+.fc-short{display:grid; grid-template-columns:minmax(0,260px) minmax(0,1fr); gap:18px; align-items:start; margin-top:6px;}
+.fc-short-view{display:flex; flex-direction:column; align-items:center; gap:8px; position:sticky; top:12px;}
+.fc-monitor.fc-short-mon{margin:0; max-width:260px;}
+.fc-short-len{font-size:12px; color:#CFC2A6; font-variant-numeric:tabular-nums;}
+.fc-short-side{display:flex; flex-direction:column; gap:10px; min-width:0;}
+.fc-short-side .cfg-field{margin:0;}
+.fc-short-side .fc-runrow{margin-top:2px;}
+.fc-short-acts{display:flex; flex-wrap:wrap; gap:8px;}
+.fc-short-picks{display:grid; grid-template-columns:repeat(auto-fill, minmax(64px, 1fr)); gap:6px; max-height:236px; overflow:auto; padding:2px;}
+.fc-pick{position:relative; aspect-ratio:16/9; border-radius:8px; overflow:hidden; border:1px solid rgba(230,174,55,.16); background:#0D0818; padding:0; color:#CFC2A6; display:flex; align-items:center; justify-content:center; opacity:.55; transition:opacity .15s, border-color .15s;}
+.fc-pick img{position:absolute; inset:0; width:100%; height:100%; object-fit:cover;}
+.fc-pick span{position:absolute; left:3px; bottom:2px; font-size:10.5px; font-weight:700; color:#fff; text-shadow:0 1px 2px #000; font-variant-numeric:tabular-nums;}
+.fc-pick i{position:absolute; right:3px; top:3px; width:15px; height:15px; border-radius:50%; background:var(--gold); color:#1A0F05; display:flex; align-items:center; justify-content:center;}
+.fc-pick:hover{opacity:.85;}
+.fc-pick.on{opacity:1; border:2px solid var(--gold);}
+.fc-pick:focus-visible{outline:2px solid var(--gold-soft); outline-offset:2px;}
+.fc-short-opts{display:grid; grid-template-columns:1fr 1fr; gap:10px;}
+.fc-short-result video{max-height:520px; aspect-ratio:9/16; width:auto; max-width:100%; align-self:center;}
+.fc-short-kit{margin-top:4px;}
+.fc-short-kit .yt-lbl span{display:inline-flex; align-items:center; gap:6px;}
+
 @media (max-width:600px){
+  .fc-short{grid-template-columns:1fr;}
+  .fc-short-view{position:static;}
+  .fc-monitor.fc-short-mon{max-width:230px;}
+  .fc-short-opts{grid-template-columns:1fr;}
   .fc-row-main{grid-template-columns:auto minmax(0,1fr);}
   .fc-acts{grid-column:1 / -1; justify-content:flex-end;}
   .fc-thumb{width:100px;}
   .fc-opts{grid-template-columns:1fr;}
-  .fc-thumbmaker{grid-template-columns:1fr;}
+  .fc-tv-pair{grid-template-columns:1fr;}
+  .fc-thumbmaker .fc-tm-ctrls{grid-template-columns:1fr;}
   .fc-markprev-pair{grid-template-columns:1fr;}
   .fc-drop.compact{flex-direction:column;}
 }

@@ -1,5 +1,5 @@
 /*
- * Reads the video files out of a .zip in the browser, without loading
+ * Reads the video files (and pictures) out of a .zip in the browser, without loading
  * the whole archive into memory: the zip's index (central directory) is
  * read from the end of the file, stored entries become slices of the
  * original file, and deflated entries are inflated as a stream.
@@ -14,8 +14,13 @@ const VIDEO_TYPES = {
   mkv: "video/x-matroska",
 };
 
+const PICTURE_TYPES = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+
 export function videoType(name) {
   return VIDEO_TYPES[(String(name).split(".").pop() || "").toLowerCase()] || "";
+}
+function pictureType(name) {
+  return PICTURE_TYPES[(String(name).split(".").pop() || "").toLowerCase()] || "";
 }
 
 export function isZip(file) {
@@ -102,7 +107,7 @@ export async function unzipVideos(zip) {
   for (const en of entries) {
     const base = en.name.split("/").pop();
     if (!base || en.name.endsWith("/") || en.name.startsWith("__MACOSX/") || base.startsWith("._")) continue;
-    const type = videoType(base);
+    const type = videoType(base) || pictureType(base); // scene clips, and pictures used as scenes
     if (!type) continue;
     if (en.flags & 1) { skipped.push(`${base} (password-protected)`); continue; }
     const lh = await view(zip, en.local, en.local + 30);
