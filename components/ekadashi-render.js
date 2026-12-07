@@ -11,7 +11,8 @@ export const FORMATS = {
   short: { w: 1080, h: 1920, vbps: 6000000, label: "Shorts 9:16" },
 };
 
-export const FONT_HI = `"Noto Sans Devanagari", "Tiro Devanagari Hindi", "Mukta", system-ui, sans-serif`;
+// Devanagari first, then the other Indian scripts (each font only covers its own script)
+export const FONT_HI = `"Noto Sans Devanagari", "Noto Sans Bengali", "Noto Sans Gujarati", "Noto Sans Gurmukhi", "Noto Sans Tamil", "Noto Sans Telugu", "Noto Sans Kannada", "Noto Sans Malayalam", "Noto Sans Oriya", "Tiro Devanagari Hindi", "Mukta", system-ui, sans-serif`;
 
 export const pad2 = (n) => String(n).padStart(2, "0");
 export const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
@@ -36,13 +37,15 @@ export function once(el, ev, ms) {
   });
 }
 
-export async function loadFonts() {
+/** Wait for the fonts drawn on the video; `sample` (the subtitles, say) also loads other scripts' fonts. */
+export async function loadFonts(sample) {
   if (typeof document === "undefined" || !document.fonts || !document.fonts.load) return;
   const faces = ["500", "600", "700", "800"].map((w) => `${w} 40px "Noto Sans Devanagari"`);
-  await Promise.race([
-    Promise.all(faces.map((f) => document.fonts.load(f, "अआकथा Aa").catch(() => {}))),
-    new Promise((r) => setTimeout(r, 2500)),
-  ]);
+  const jobs = faces.map((f) => document.fonts.load(f, "अआकथा Aa").catch(() => {}));
+  if (sample && /[\u0980-\u0DFF]/.test(sample)) {
+    ["600", "800"].forEach((w) => jobs.push(document.fonts.load(`${w} 40px ${FONT_HI}`, sample).catch(() => {})));
+  }
+  await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 3500))]);
 }
 
 /* ================================================================== */
@@ -58,10 +61,11 @@ export function buildTimeline(clips, s, texts) {
   if (s.shlokaOn && (s.shlokaText || "").trim()) parts.push({ kind: "card", variant: "shloka", len: s.shlokaDur || 6, title: s.shlokaText, sub: s.shlokaMeaning || "" });
   clips.forEach((c) => {
     const tx = texts(c.scene);
+    const lines = tx.lines || { hi: tx.hi, en: tx.en };
     parts.push({
       kind: "clip", clip: c, len: Math.max(0.5, c.trimOut - c.trimIn),
-      title: tx.title, hi: tx.hi, en: tx.en,
-      sub: s.subs === "hi" ? tx.hi : s.subs === "en" ? tx.en : "",
+      title: tx.chapter || tx.title, hi: tx.hi, en: tx.en, lines,
+      sub: s.subs && s.subs !== "off" ? lines[s.subs] || "" : "",
       voice: c.voice || null,
     });
   });
@@ -107,7 +111,7 @@ export function makeSrt(parts, lang) {
   const rows = [];
   parts.forEach((p, i) => {
     if (p.kind !== "clip") return;
-    const text = lang === "hi" ? p.hi : p.en;
+    const text = (p.lines && p.lines[lang]) || (lang === "hi" ? p.hi : lang === "en" ? p.en : "");
     if (!text) return;
     const [a, b] = subWindow(parts, i);
     rows.push(`${rows.length + 1}\n${fmtSrtTime(a)} --> ${fmtSrtTime(Math.max(a + 0.3, b - 0.05))}\n${text}\n`);

@@ -166,7 +166,7 @@ export function SceneTools({ scene, n, clip, onSave, onRewrite }) {
 /* ---- Make clips: one scene at a time --------------------------------- */
 const STATUS_LABEL = { done: "Made", redo: "Redo" };
 
-export function Tracker({ board, ekEn, pos, setPos, promptFor, setSceneStatus, renderTools, onFinalCut }) {
+export function Tracker({ board, ekEn, pos, setPos, promptFor, negativeFor, castFor, tool, setSceneStatus, renderTools, onFinalCut }) {
   const n = board.length;
   if (!n) return null;
   const i = Math.min(Math.max(0, pos || 0), n - 1);
@@ -180,6 +180,9 @@ export function Tracker({ board, ekEn, pos, setPos, promptFor, setSceneStatus, r
   const mark = (st) => { setSceneStatus(i, st); setPos(nextNotDone()); };
   const name = fileNameFor(ekEn, i + 1);
   const allDone = done === n;
+  const neg = negativeFor ? negativeFor(i) : "";
+  const cast = castFor ? castFor(i) : [];
+  const toolName = tool ? tool.name : "your video tool";
 
   return (
     <div className="trk">
@@ -212,9 +215,25 @@ export function Tracker({ board, ekEn, pos, setPos, promptFor, setSceneStatus, r
         {s.hindi && <p className="trk-line">{s.hindi}</p>}
         <div className="trk-step">
           <span className="trk-step-n">1</span>
-          <span className="trk-step-t">Copy the prompt and paste it into your video tool.</span>
+          <span className="trk-step-t">Copy the prompt and paste it into {toolName}.</span>
           <CopyButton gold big text={promptFor(i)} label={`Copy the prompt for scene ${i + 1}`}>Copy prompt</CopyButton>
         </div>
+        {neg && (
+          <div className="trk-step sub">
+            <span className="trk-step-n">+</span>
+            <span className="trk-step-t">Paste this into {toolName}'s <b>negative prompt</b> box.</span>
+            <CopyButton text={neg} label={`Copy the negative prompt for scene ${i + 1}`}>Copy negative</CopyButton>
+          </div>
+        )}
+        {cast.length > 0 && (
+          <p className="trk-cast">
+            <b>In this scene:</b> {cast.map((c) => c.name).join(" · ")}
+            <span> — add their pictures ({cast.map((c) => c.file + ".png").join(", ")}) if {toolName} can use them.</span>
+          </p>
+        )}
+        {tool && !tool.voice && s.hindi && (
+          <p className="trk-voice">{toolName} makes this clip without the voice. Add the line in Final Cut (open the clip → Voice): <span>“{s.hindi}”</span></p>
+        )}
         <div className="trk-step">
           <span className="trk-step-n">2</span>
           <span className="trk-step-t">Save the clip with this name, so the final cut puts it in place: <code>{name}</code></span>
@@ -291,6 +310,13 @@ export const SCENES_CSS = `
 .trk-step-t{font-size:13px; color:#D9CDAF; line-height:1.5; min-width:0; overflow-wrap:anywhere;}
 .trk-step-t code{font-family:ui-monospace,'SF Mono',Menlo,monospace; font-size:12.5px; color:var(--gold-soft); background:rgba(230,174,55,.1); padding:1px 6px; border-radius:5px;}
 .trk-nav{display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end;}
+.trk-step.sub{background:rgba(198,64,44,.08); border-color:rgba(198,64,44,.3);}
+.trk-step.sub .trk-step-n{border-color:#F0B3A5; color:#F0B3A5;}
+.trk-cast{margin:0; font-size:12.5px; color:#D9CDAF; line-height:1.5; background:rgba(138,92,192,.1); border:1px solid rgba(138,92,192,.3); border-radius:10px; padding:7px 10px;}
+.trk-cast b{color:#E5D4FA;}
+.trk-cast span{color:#A99B7E;}
+.trk-voice{margin:0; font-size:12.5px; color:#CFC2A6; line-height:1.5;}
+.trk-voice span{font-family:var(--f-hi); color:#EBDCBB;}
 .trk-prompt summary{cursor:pointer; font-size:12.5px; color:var(--gold-2);}
 .trk-prompt pre{margin-top:8px;}
 @media (max-width:600px){

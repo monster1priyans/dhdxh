@@ -13,6 +13,7 @@ import { saveFile } from "./ekadashi-save";
 import { askClaudeJson } from "./ekadashi-ai";
 import { Seg, CopyMini, Skips, RunClock } from "./ekadashi-fcui";
 import { FORMATS, buildTimeline, composeFrame, drawCard, fmtClock, fmtSec, loadFonts, once } from "./ekadashi-render";
+import { langNative, ensureFonts } from "./ekadashi-langs";
 
 const F = FORMATS.short;
 const AIM = 55; // seconds of scenes to aim for when picking automatically
@@ -48,7 +49,7 @@ Reply with only JSON like:
 {"scenes":[2,9,17,30,41],"hook":"...","title":"... #Shorts","hashtags":["#Shorts","#Ekadashi"]}`;
 }
 
-export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, overlays, engine, slug }) {
+export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, overlays, engine, slug, subLangs = [] }) {
   const [picks, setPicks] = useState(null); // null: picked automatically
   const [hook, setHook] = useState(null);
   const [title, setTitle] = useState(null);
@@ -63,7 +64,7 @@ export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, 
   const canvasRef = useRef(null), boxRef = useRef(null), vRef = useRef(null);
 
   useEffect(() => () => { if (result) URL.revokeObjectURL(result.url); }, [result]);
-  const subs = hasText ? subsSel ?? "hi" : "off";
+  const subs = hasText ? (subsSel && (["off", "hi", "en"].includes(subsSel) || subLangs.includes(subsSel)) ? subsSel : "hi") : "off";
 
   const ids = useMemo(() => {
     const have = new Set(timeline.map((c) => c.id));
@@ -95,7 +96,7 @@ export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, 
   const busy = !!engine.run;
   const plan = () => ({
     who: "short", canvas: canvasRef.current, monitor: boxRef.current, parts: stl.parts, total: stl.total, f: F,
-    ov, subs: subs !== "off", fit, onResult: setResult, onMsg: setMsg, what: "Short", fastOk: engine.fastOk,
+    ov, subs: subs !== "off", subsLang: subs, fit, onResult: setResult, onMsg: setMsg, what: "Short", fastOk: engine.fastOk,
   });
 
   // a still of the Short's first seconds while nothing plays
@@ -106,7 +107,8 @@ export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, 
     let cancelled = false;
     c.width = F.w; c.height = F.h;
     (async () => {
-      await loadFonts();
+      if (subs !== "off" && subs !== "hi" && subs !== "en") await ensureFonts([subs]);
+      await loadFonts(stl.parts.map((p) => p.sub || "").join(" ").slice(0, 600));
       if (cancelled) return;
       const g = c.getContext("2d");
       const i = stl.parts.findIndex((p) => p.kind === "clip");
@@ -214,7 +216,7 @@ export default function ShortMaker({ timeline, texts, sett, ek, board, hasText, 
           <div className="field">
             <span className="lbl">Subtitles</span>
             <Seg label="Short subtitles" value={subs} onChange={setSubs}
-              options={[{ v: "off", l: "Off" }, { v: "hi", l: "हिन्दी", disabled: !hasText }, { v: "en", l: "English", disabled: !hasText }]} />
+              options={[{ v: "off", l: "Off" }, { v: "hi", l: "हिन्दी", disabled: !hasText }, { v: "en", l: "English", disabled: !hasText }, ...subLangs.map((c) => ({ v: c, l: langNative(c) }))]} />
           </div>
           <div className="field">
             <span className="lbl">Wide clips in a tall frame</span>

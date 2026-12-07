@@ -18,14 +18,16 @@ import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   Copy, Check, Download, Film, Upload, ArrowUp, ArrowDown, Volume2, VolumeX,
   Eye, EyeOff, Scissors, ImageIcon, Music, Trash, Package, Square, Play,
-  Clapperboard, Youtube, AlertTriangle, RefreshCw, X, Mic, ScrollText, Sparkles,
+  Clapperboard, Youtube, AlertTriangle, RefreshCw, X, Mic, ScrollText, Sparkles, Megaphone,
 } from "./ekadashi-icons";
 import { saveFile, makeZip, utf8 } from "./ekadashi-save";
 import { unzipVideos, isZip, videoType } from "./ekadashi-unzip";
 import { fastExport, fastExportReady } from "./ekadashi-fastexport";
 import { Seg, CopyMini, NumField, Range, Skips, RunClock } from "./ekadashi-fcui";
 import { checkClips, readCheck, ISSUES } from "./ekadashi-check";
-import { claudeCanSee } from "./ekadashi-ai";
+import { claudeCanSee, askClaudeJson } from "./ekadashi-ai";
+import { langNative, langName, langsWithLines, ensureFonts } from "./ekadashi-langs";
+import { PROMO_KEYS, promoTemplates, promoPrompt, cleanPromo } from "./ekadashi-promo";
 import ShortMaker from "./EkadashiShorts";
 import {
   composeFrame, drawPicture, srcSize, THUMB_STYLES, FONT_HI, FORMATS, audAlpha, blurMark, buildTimeline, clamp, drawCard, drawCover, drawSubtitle, drawThumb, drawVideo, fitText, fmtClock, fmtSec, fmtSrtTime, loadFonts, makeChapters, makeSrt, markBox, once, pad2, r1, roundRect, srcRect, subWindow, visAlpha, wrapLines,
@@ -53,7 +55,7 @@ const DEFAULTS = {
   stillDur: 5,
   duck: true, underVoice: 0.3, narrOffset: 0, narrVol: 1,
   mantraOn: false, mantraText: "ॐ नमो भगवते वासुदेवाय", mantraPos: "top",
-  chapterTitles: false,
+  chapterTitles: false, chapLang: "hi",
   shlokaOn: false, shlokaText: "", shlokaMeaning: "", shlokaDur: 6,
   exportMode: "fast",
 };
@@ -860,7 +862,7 @@ function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
 /* ================================================================== */
 /*  Final Cut                                                          */
 /* ================================================================== */
-export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters = [] }) {
+export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters = [], nextEk = null, storyText = "", promo = null, onPromo = () => {}, onTitlesHi = () => {} }) {
   const [clips, setClips] = useState([]);
   const [s, setS] = useState(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
@@ -1001,9 +1003,17 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
     if (scanRun.current === run) setScan(null);
   }
 
+  // Hindi chapter titles are used only when every scene has one, so chapters never mix languages
+  const hiTitlesReady = board.length > 0 && board.every((b) => b.titleHi);
+  const chapHi = s.chapLang === "hi" && hiTitlesReady;
   const texts = (n) => {
     const b = board[n - 1];
-    return b ? { title: b.title || `Scene ${n}`, hi: b.hindi || "", en: b.english || "" } : { title: `Scene ${n}`, hi: "", en: "" };
+    if (!b) return { title: `Scene ${n}`, chapter: `Scene ${n}`, hi: "", en: "", lines: {} };
+    const title = b.title || `Scene ${n}`;
+    return {
+      title, chapter: chapHi ? b.titleHi : title, hi: b.hindi || "", en: b.english || "",
+      lines: { ...(b.tr || {}), hi: b.hindi || "", en: b.english || "" },
+    };
   };
   const sett = useMemo(() => ({
     ...s,
@@ -1014,10 +1024,13 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
   const ordered = useMemo(() => sortClips(clips), [clips]);
   const usable = useMemo(() => ordered.filter((c) => !c.bad), [ordered]);
   const timeline = useMemo(() => usable.filter((c) => c.include), [usable]);
-  const tl = useMemo(() => buildTimeline(timeline, sett, texts), [timeline, sett, board]);
+  const tl = useMemo(() => buildTimeline(timeline, sett, texts), [timeline, sett, board, chapHi]);
   const chapters = useMemo(() => makeChapters(tl.parts, tl.total), [tl]);
   const hasText = board.length > 0;
   const hasSubs = tl.parts.some((p) => p.kind === "clip" && (p.hi || p.en));
+  const subLangs = langsWithLines(board);
+  const srtLangs = ["hi", "en", ...subLangs];
+  useEffect(() => { if (subLangs.length) ensureFonts(subLangs); }, [subLangs.join(",")]);
   const fmt = FORMATS[s.res] || FORMATS["1080"];
   const mark = s.markOn ? { corner: s.markCorner, size: s.markSize, method: s.markMethod } : null;
   const narr = narration ? { ...narration, offset: s.narrOffset, vol: s.narrVol } : null;
@@ -1202,7 +1215,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
   function mainPlan() {
     return {
       who: "main", canvas: canvasRef.current, monitor: monitorRef.current, parts: tl.parts, total: tl.total, f: fmt,
-      ov: overlays, subs: s.subs !== "off", fit: s.fit, onResult: setResult, onMsg: setMsg, what: "video", fastOk,
+      ov: overlays, subs: s.subs !== "off", subsLang: s.subs, fit: s.fit, onResult: setResult, onMsg: setMsg, what: "video", fastOk,
     };
   }
 
@@ -1230,7 +1243,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
     setRun({ kind, who: plan.who });
     let ctx = null, rec = null, wake = null, vStream = null;
     try {
-      await loadFonts();
+      await readyFonts(plan);
       const AC = window.AudioContext || window.webkitAudioContext;
       ctx = new AC();
       await ctx.resume();
@@ -1292,7 +1305,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
     let wake = null;
     try {
       try { if (navigator.wakeLock) wake = await navigator.wakeLock.request("screen"); } catch {}
-      await loadFonts();
+      await readyFonts(plan);
       const res = await fastExport({
         parts, total, fmt: f, fit: plan.fit, mark, subs: plan.subs, overlays: ov,
         sound: { music, musicVol: s.musicVol, leveler: s.leveler, narration: plan.who === "main" ? narr : null, duck: s.duck, underVoice: s.underVoice },
@@ -1313,6 +1326,11 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
       try { if (wake) wake.release(); } catch {}
       setRun(null);
     }
+  }
+  /** The fonts this video draws with, including another script's when the subtitles use one. */
+  async function readyFonts(plan) {
+    if (plan.subsLang && plan.subsLang !== "hi" && plan.subsLang !== "en") await ensureFonts([plan.subsLang]);
+    await loadFonts(plan.parts.map((p) => p.sub || "").join(" ").slice(0, 600));
   }
   function stopRun() { if (ctlRef.current) ctlRef.current.stopped = true; }
   function seekRun(d) { if (ctlRef.current && run && run.kind === "preview") ctlRef.current.seekBy += d; }
@@ -1366,6 +1384,26 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
   const tags = ((ytMeta && ytMeta.tags && ytMeta.tags.length) ? ytMeta.tags
     : [`${ek.en} Ekadashi`, "Ekadashi vrat katha", "एकादशी व्रत कथा", ek.hi, "Vishnu katha", "bhakti"]).join(", ");
   const chapterText = chapters.map((c) => `${fmtClock(c.t)} ${c.title}`).join("\n");
+  const share = { ...promoTemplates(ek, nextEk), ...(promo || {}) };
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoMsg, setPromoMsg] = useState(null);
+  /** Claude writes the sharing texts for this katha, and a Hindi chapter title for every scene. */
+  async function writePromo() {
+    setPromoBusy(true); setPromoMsg(null);
+    try {
+      const raw = await askClaudeJson(promoPrompt({ ek, nextEk, title: ytTitle, story: storyText, board }), { fresh: true });
+      const r = cleanPromo(raw, board.length);
+      if (!r.promo) throw new Error("Claude's answer couldn't be read — try again");
+      onPromo({ ...(promo || {}), ...r.promo, by: "claude" });
+      const full = r.titles.length === board.length && r.titles.every(Boolean);
+      if (r.titles.some(Boolean)) onTitlesHi(r.titles);
+      setPromoMsg({ kind: "ok", text: `Claude wrote the sharing texts${full ? ` and ${r.titles.length} Hindi chapter titles` : ""}. Change anything you like.` });
+    } catch (e) {
+      setPromoMsg({ kind: "err", text: `Couldn't ask Claude: ${e.message}` });
+    } finally {
+      setPromoBusy(false);
+    }
+  }
   const fullDesc = [baseDesc, chapters.length ? "Chapters\n" + chapterText : "", hashtags].filter(Boolean).join("\n\n");
 
   async function saveKit() {
@@ -1377,10 +1415,12 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
       { name: "youtube-tags.txt", data: utf8(tags) },
     ];
     if (hasSubs) {
-      const hi = makeSrt(tl.parts, "hi"), en = makeSrt(tl.parts, "en");
-      if (hi) files.push({ name: `${name}-hindi.srt`, data: utf8(hi) });
-      if (en) files.push({ name: `${name}-english.srt`, data: utf8(en) });
+      srtLangs.forEach((c) => {
+        const t = makeSrt(tl.parts, c);
+        if (t) files.push({ name: `${name}-${langName(c).toLowerCase()}.srt`, data: utf8(t) });
+      });
     }
+    PROMO_KEYS.forEach(({ k, file }) => { if (share[k]) files.push({ name: file, data: utf8(share[k]) }); });
     try {
       const tb = thumbApi.current && (await thumbApi.current.blob());
       if (tb) files.push({ name: `${name}-thumbnail.jpg`, data: new Uint8Array(await tb.arrayBuffer()) });
@@ -1573,7 +1613,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
           <div className="field">
             <span className="lbl">Subtitles on the video</span>
             <Seg label="Subtitles" value={s.subs} onChange={(v) => set("subs", v)}
-              options={[{ v: "off", l: "Off" }, { v: "hi", l: "हिन्दी", disabled: !hasText }, { v: "en", l: "English", disabled: !hasText }]} />
+              options={[{ v: "off", l: "Off" }, { v: "hi", l: "हिन्दी", disabled: !hasText }, { v: "en", l: "English", disabled: !hasText }, ...subLangs.map((c) => ({ v: c, l: langNative(c) }))]} />
             <span className="hint">{hasText ? "Burned into the picture. The upload kit also has .srt files you can add on YouTube instead." : "Needs the storyboard from step 1 (it holds each scene's line)."}</span>
           </div>
         </div>
@@ -1741,10 +1781,36 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
             <div className="yt-lbl"><span>Description · chapters timed to your video</span><CopyMini text={fullDesc} label="Copy description" /></div>
             <pre className="fc-chapters">{fullDesc}</pre>
             {!chapters.length && timeline.length > 0 && <span className="hint">Chapters show up when the video is long enough: YouTube needs at least 3 chapters of 10 seconds or more.</span>}
+            {hasText && (
+              <div className="fc-chap-lang">
+                <span className="fc-lbl">Chapter titles</span>
+                <Seg label="Chapter title language" value={chapHi ? "hi" : "en"} onChange={(v) => set("chapLang", v)}
+                  options={[{ v: "hi", l: "हिन्दी", disabled: !hiTitlesReady }, { v: "en", l: "English" }]} />
+                {!hiTitlesReady && <span className="hint">{board.some((b) => b.titleHi) ? `${board.filter((b) => !b.titleHi).length} scene${board.filter((b) => !b.titleHi).length > 1 ? "s" : ""} changed since the Hindi titles were written — ` : "For Hindi chapter titles, "}tap <b>Write these with Claude</b> below.</span>}
+              </div>
+            )}
           </div>
           <div className="yt-field">
             <div className="yt-lbl"><span>Tags</span><CopyMini text={tags} label="Copy tags" /></div>
             <p className="yt-alt">{tags}</p>
+          </div>
+
+          <h3 className="fc-sub-h"><Megaphone size={15} /> Share it</h3>
+          <div className="fc-promo-top">
+            <button className="fc-btn gold" onClick={writePromo} disabled={promoBusy || !hasText}>
+              <Sparkles size={13} /> {promoBusy ? "Claude is writing…" : promo && promo.by === "claude" ? "Write them again with Claude" : "Write these with Claude"}
+            </button>
+            <span className="hint">{promo && promo.by === "claude" ? "Written for this katha. Edit them freely." : hasText ? "Below are basic versions. Claude writes ones made for this katha, plus Hindi chapter titles." : "Basic versions. Make the storyboard in step 1 to have Claude write them for this katha."}</span>
+          </div>
+          {promoMsg && <p className={promoMsg.kind === "err" ? "err" : "fc-ok"}>{promoMsg.text}</p>}
+          <div className="fc-promo">
+            {PROMO_KEYS.map(({ k, label, hint }) => (
+              <div className="yt-field" key={k}>
+                <div className="yt-lbl"><span>{label}</span><CopyMini text={share[k]} label={`Copy ${label.toLowerCase()}`} /></div>
+                <textarea className="fc-in deva fc-promo-t" rows={5} aria-label={label} value={share[k]} onChange={(e) => onPromo({ ...share, by: (promo && promo.by) || "you", [k]: e.target.value })} />
+                <span className="hint">{hint}</span>
+              </div>
+            ))}
           </div>
 
           <h3 className="fc-sub-h"><ImageIcon size={15} /> Thumbnail</h3>
@@ -1752,14 +1818,15 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
 
           <div className="fc-ed-row">
             <button className="fc-btn gold" onClick={saveKit}><Package size={14} /> Save upload kit (.zip)</button>
-            <span className="hint">Title, description, tags{hasSubs ? ", Hindi + English .srt" : ""} and both thumbnails (yours first) in one file.</span>
+            <span className="hint">Title, description, tags{hasSubs ? `, subtitles (${srtLangs.map((c) => langName(c)).join(", ")})` : ""}, the sharing texts and both thumbnails (yours first) in one file.</span>
           </div>
           {kitMsg && <p className={kitMsg.kind === "err" ? "err" : "fc-ok"}>{kitMsg.text}</p>}
           <ol className="fc-steps">
             <li>On YouTube Studio, choose <b>Create → Upload video</b> and pick the saved video.</li>
             <li>Paste the title and the description (the chapters are already inside it).</li>
             <li>Add the thumbnail under <b>Thumbnail → Upload file</b>.</li>
-            {hasSubs && <li>Under <b>Subtitles → Add language → Upload file</b>, add the Hindi and English .srt files.</li>}
+            {hasSubs && <li>Under <b>Subtitles → Add language → Upload file</b>, add each .srt file ({srtLangs.map((c) => langName(c)).join(", ")}).</li>}
+            <li>After publishing, post the pinned comment and pin it, then share the community post and the WhatsApp message.</li>
             <li>Paste the tags under <b>Show more → Tags</b>, then publish.</li>
           </ol>
         </div>
@@ -1768,7 +1835,7 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
       {/* 5 — a Short from the same clips */}
       <section className="card" aria-labelledby="fc-h5">
         <div className="section-h" id="fc-h5"><Film size={18} /><span>5 · YouTube Short</span><span className="section-sub">a vertical teaser from the same clips · hook line · end card</span></div>
-        <ShortMaker timeline={timeline} texts={texts} sett={sett} ek={ek} board={board} hasText={hasText} overlays={overlays}
+        <ShortMaker timeline={timeline} texts={texts} sett={sett} ek={ek} board={board} hasText={hasText} overlays={overlays} subLangs={subLangs}
           slug={fileSlug(ek)}
           engine={{ run, start: startRun, stop: stopRun, seek: seekRun, runInfo, fastOk: fastShortOk, mark }} />
       </section>
@@ -1922,6 +1989,12 @@ textarea.fc-in{resize:vertical; line-height:1.5;}
 .fc-steps{margin:4px 0 0; padding-left:20px; font-size:13px; color:#CFC2A6; line-height:1.7;}
 .fc-steps b{color:var(--gold-soft); font-weight:600;}
 
+/* sharing texts, chapter language */
+.fc-chap-lang{display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap; margin-top:6px;}
+.fc-promo-top{display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap;}
+.fc-promo{display:grid; grid-template-columns:1fr 1fr; gap:12px;}
+.fc-promo-t{width:100%; min-height:110px; max-height:380px; field-sizing:content; resize:vertical; font-size:14px; line-height:1.6;}
+
 /* Claude's clip check */
 .fc-claude{margin:10px 0 4px; background:rgba(138,92,192,.1); border-color:rgba(138,92,192,.38);}
 .fc-claude > svg{color:var(--plum-soft);}
@@ -1966,6 +2039,7 @@ textarea.fc-in{resize:vertical; line-height:1.5;}
   .fc-acts{grid-column:1 / -1; justify-content:flex-end;}
   .fc-thumb{width:100px;}
   .fc-opts{grid-template-columns:1fr;}
+  .fc-promo{grid-template-columns:1fr;}
   .fc-tv-pair{grid-template-columns:1fr;}
   .fc-thumbmaker .fc-tm-ctrls{grid-template-columns:1fr;}
   .fc-markprev-pair{grid-template-columns:1fr;}

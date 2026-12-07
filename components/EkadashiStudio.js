@@ -3,13 +3,17 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
   Copy, Check, Download, Sparkles, ChevronDown, Search, RefreshCw,
-  Loader2, Film, ScrollText, Clapperboard, X, Users, Mic, Youtube, PlayCircle
+  Loader2, Film, ScrollText, Clapperboard, X, Users, Mic, Youtube, PlayCircle, Calendar, ImagePlus
 } from "./ekadashi-icons";
 import FinalCut from "./EkadashiFinalCut";
 import { callClaude } from "./ekadashi-ai";
 import { saveFile } from "./ekadashi-save";
 import { PlanEditor, SceneTools, Tracker, SCENES_CSS, maxWordsFor, isTooLong, shortenNote } from "./EkadashiScenes";
 import { ProjectBar, PROJECT_CSS, local as projLocal, connectCloud, newProjectId } from "./EkadashiProjects";
+import { TOOLS, TOOL_LIST, toolOf, nearestClip, buildPrompt, negativeFor, allPromptsText, castOf, refPrompts, refFileName } from "./ekadashi-tools";
+import { LANG_BY, langNative, langName, lineIn, langsWithLines, ensureFonts, ensureBaseFonts } from "./ekadashi-langs";
+import Planner, { PLANNER_CSS } from "./EkadashiPlanner";
+import LanguagesCard, { LANGS_CSS } from "./EkadashiLanguages";
 
 /* ================================================================== */
 /*  Ekadashi data — 24 of the year + 2 Adhik-maas                      */
@@ -321,12 +325,6 @@ Output only these lines.`;
 }
 
 /* ---- assembly ----------------------------------------------------- */
-function lookupVoice(sheet, speaker) {
-  if (!sheet || !speaker) return "";
-  const key = speaker.replace(/\s*\(V\.O\.\)\s*/i, "").trim().toUpperCase();
-  const hit = sheet.find((c) => c.name && c.name.toUpperCase() === key);
-  return hit ? hit.voice : "";
-}
 function speakerLabel(s) {
   if (s.type !== "dialogue") return "Narrator";
   return (s.speaker || "Narrator").replace(/\s*\(V\.O\.\)\s*/i, "").trim();
@@ -335,36 +333,8 @@ function fmtTime(sec) {
   const m = Math.floor(sec / 60), r = sec % 60;
   return `${m}:${String(r).padStart(2, "0")}`;
 }
-function buildPrompt(s, pos, cfg, sheet) {
-  const clip = cfg.clip;
-  const isD = s.type === "dialogue";
-  let neg = (cfg.neg || "").trim().replace(/\.$/, "");
-  if (isD) neg += ", no voice swapping, no wrong-speaker audio";
-  else neg += ", no worshipped idols or statues";
-  if (s.sensitive) neg += ", no cruelty, no violence";
-  const style = (cfg.style || "").trim().replace(/;$/, "");
-
-  const L = [];
-  L.push(`SCENE ${pos} VIDEO PROMPT  (${clip}s · ${cfg.engine})`);
-  L.push(`STYLE: ${style}; NEG: ${neg}.`);
-  L.push(`SCENE (over ${clip}s): ${s.scene}`);
-  L.push(`CAMERA: ${s.camera}`);
-  if (isD && s.emotion) L.push(`EMOTION/BODY: ${s.emotion}`);
-  L.push(`AUDIO: ${(s.audio || "").replace(/[.;]\s*$/, "")}; ${isD ? "exactly one male voice." : "single narrator voice."}`);
-  if (isD) {
-    const v = lookupVoice(sheet, s.speaker) || s.voice || "distinct adult male voice";
-    L.push(`VOICE: exactly ONE voice — ${v} (${s.speaker}). Others NON-SPEAKING and silent.`);
-    L.push(`LIP-SYNC: animate only ${s.speaker}'s mouth to the full line; others' mouths stay closed.`);
-    L.push(`${s.speaker} → ${s.listener || "the others"} (${s.speaker} speaks; others silent)`);
-  } else {
-    L.push(`VOICE: ${cfg.narratorVoice} (only voice in clip).`);
-    L.push(`${s.speaker || "Narrator (V.O.)"} → ${s.listener || "Audience"}`);
-  }
-  L.push(`"${s.hindi}"`);
-  return L.join("\n");
-}
 function dubScript(board, clip, key) {
-  return board.map((s, i) => `[${fmtTime(i * clip)}] ${speakerLabel(s).toUpperCase()}: ${(key === "hi" ? s.hindi : s.english) || ""}`).join("\n");
+  return board.map((s, i) => `[${fmtTime(i * clip)}] ${speakerLabel(s).toUpperCase()}: ${lineIn(s, key)}`).join("\n");
 }
 function charSheetText(chars) {
   if (!chars.length) return "";
@@ -378,7 +348,7 @@ function fmtSrt(sec) {
   return `${h}:${m}:${s},000`;
 }
 function srt(board, clip, key) {
-  return board.map((s, i) => `${i + 1}\n${fmtSrt(i * clip)} --> ${fmtSrt((i + 1) * clip)}\n${(key === "hi" ? s.hindi : s.english) || ""}\n`).join("\n");
+  return board.map((s, i) => `${i + 1}\n${fmtSrt(i * clip)} --> ${fmtSrt((i + 1) * clip)}\n${lineIn(s, key)}\n`).join("\n");
 }
 function downloadText(name, text) {
   saveFile(name, text).catch((e) => console.warn(e));
@@ -414,7 +384,7 @@ const store = {
 /* ================================================================== */
 /*  Small UI pieces                                                    */
 /* ================================================================== */
-function CopyBtn({ text, label, small, gold }) {
+function CopyBtn({ text, label, small, gold, children }) {
   const [done, setDone] = useState(false);
   return (
     <button
@@ -431,7 +401,7 @@ function CopyBtn({ text, label, small, gold }) {
       }}
     >
       {done ? <Check size={small ? 13 : 15} /> : <Copy size={small ? 13 : 15} />}
-      {!small && <span>{done ? "Copied" : "Copy"}</span>}
+      {!small && <span>{done ? "Copied" : children || "Copy"}</span>}
     </button>
   );
 }
@@ -554,6 +524,7 @@ export default function EkadashiStudio() {
   const [scenes, setScenes] = useState(42);
 
   // editable reference
+  const [tool, setTool] = useState("omni");
   const [engine, setEngine] = useState(DEFAULT_ENGINE);
   const [narratorVoice, setNarratorVoice] = useState(DEFAULT_NARRATOR);
   const [style, setStyle] = useState(DEFAULT_STYLE);
@@ -569,6 +540,9 @@ export default function EkadashiStudio() {
   const [loaded, setLoaded] = useState(false);
   const [ytMeta, setYtMeta] = useState(null);
   const [mode, setMode] = useState("write");
+  const [langs, setLangs] = useState([]);
+  const [storyTr, setStoryTr] = useState({});
+  const [promo, setPromo] = useState(null);
 
   // process
   const [loading, setLoading] = useState(false);
@@ -599,11 +573,19 @@ export default function EkadashiStudio() {
   const cloudBusy = useRef(false);
   const cloudPending = useRef(new Map()); // project id -> latest save waiting to go up
 
+  // planner: Ekadashis being prepared one after another
+  const [prepQueue, setPrepQueue] = useState([]);
+  const [prepNow, setPrepNow] = useState(null);
+  const [prepTick, setPrepTick] = useState(0);
+  const prepRun = useRef(false);
+  const [planner, setPlanner] = useState({ lead: 3, show: 6 });
+
   /* ---- projects ----------------------------------------------------- */
   const snapshot = () => ({
     ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
-    activeLang, dubLang, sbView, engine, narratorVoice, style, neg,
-    genEkEn: genEk ? genEk.en : null, genCtx, mode, beats, planReview, trackPos,
+    activeLang, dubLang, sbView, tool, engine, narratorVoice, style, neg,
+    genEkEn: genEk ? genEk.en : null, genCtx, mode: mode === "cut" ? "cut" : "write", beats, planReview, trackPos,
+    langs, storyTr, promo,
   });
 
   /** A project's saved data with every field filled in, in the same shape snapshot() makes. */
@@ -618,11 +600,15 @@ export default function EkadashiStudio() {
       story: d.story || { hi: "", en: "" }, characters: Array.isArray(d.characters) ? d.characters : [],
       board: Array.isArray(d.board) ? d.board : [], ytMeta: d.ytMeta || null,
       activeLang: d.activeLang || "hi", dubLang: d.dubLang || "hi", sbView: d.sbView || "track",
+      tool: TOOLS[d.tool] ? d.tool : (TOOL_LIST.find((t) => t.name.toLowerCase() === String(d.engine || "").toLowerCase()) || TOOLS.omni).id,
       engine: d.engine || DEFAULT_ENGINE, narratorVoice: d.narratorVoice || DEFAULT_NARRATOR,
       style: d.style || DEFAULT_STYLE, neg: d.neg || DEFAULT_NEG,
       genEkEn: (g || e0).en, genCtx: typeof d.genCtx === "string" ? d.genCtx : "",
       mode: d.mode === "cut" ? "cut" : "write", beats: Array.isArray(d.beats) ? d.beats : [],
       planReview: d.planReview !== false, trackPos: typeof d.trackPos === "number" ? d.trackPos : 0,
+      langs: Array.isArray(d.langs) ? d.langs.filter((c) => LANG_BY[c]) : [],
+      storyTr: d.storyTr && typeof d.storyTr === "object" ? d.storyTr : {},
+      promo: d.promo && typeof d.promo === "object" ? d.promo : null,
     };
   }
 
@@ -645,6 +631,7 @@ export default function EkadashiStudio() {
     setDubLang(n.dubLang);
     setSbView(n.sbView);
     setMode(n.mode);
+    setTool(n.tool);
     setEngine(n.engine);
     setNarratorVoice(n.narratorVoice);
     setStyle(n.style);
@@ -654,6 +641,9 @@ export default function EkadashiStudio() {
     setBeats(n.beats);
     setPlanReview(n.planReview);
     setTrackPos(n.trackPos);
+    setLangs(n.langs);
+    setStoryTr(n.storyTr);
+    setPromo(n.promo);
     setResumeFrom(null); setError(null); setStatus("");
   }
 
@@ -737,7 +727,7 @@ export default function EkadashiStudio() {
     if (!loaded || !projectId) return;
     const t = setTimeout(() => { persist(); }, 500);
     return () => clearTimeout(t);
-  }, [loaded, projectId, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, engine, narratorVoice, style, neg, genEk, genCtx, mode, beats, planReview, trackPos]);
+  }, [loaded, projectId, ek, detail, lang, clip, scenes, story, characters, board, ytMeta, activeLang, dubLang, sbView, tool, engine, narratorVoice, style, neg, genEk, genCtx, mode, beats, planReview, trackPos, langs, storyTr, promo]);
 
   useEffect(() => {
     const h = () => { if (document.visibilityState === "hidden") { clearTimeout(cloudTimer.current); flushCloud(); } };
@@ -818,7 +808,7 @@ export default function EkadashiStudio() {
     clearTimeout(cloudTimer.current);
     flushCloud();
     const id = newProjectId();
-    applySnapshot({ ekEn: ek.en, detail, lang, clip, scenes, engine, narratorVoice, style, neg, planReview, dubLang });
+    applySnapshot({ ekEn: ek.en, detail, lang, clip, scenes, tool, engine, narratorVoice, style, neg, planReview, dubLang: ["hi", "en"].includes(dubLang) ? dubLang : "hi", langs });
     metaRef.current = { id, name: "New project", named: false };
     setProjectId(id);
     setProjectName("New project");
@@ -853,12 +843,12 @@ export default function EkadashiStudio() {
     }
   }
 
-  const liveCfg = () => ({ clip, engine, style, neg, narratorVoice, ek: genEk });
+  const liveCfg = () => ({ clip, engine, style, neg, narratorVoice, ek: genEk, tool });
 
-  async function genStory(which) {
-    if (detail !== "full") return await callClaude(STORY_SYS, storyPrompt(ek, which, detail, "single"));
-    const p1 = await callClaude(STORY_SYS, storyPrompt(ek, which, detail, "part1"));
-    const p2 = await callClaude(STORY_SYS, storyPrompt(ek, which, detail, "part2", p1));
+  async function genStory(which, E = ek) {
+    if (detail !== "full") return await callClaude(STORY_SYS, storyPrompt(E, which, detail, "single"));
+    const p1 = await callClaude(STORY_SYS, storyPrompt(E, which, detail, "part1"));
+    const p2 = await callClaude(STORY_SYS, storyPrompt(E, which, detail, "part2", p1));
     return (p1.trim() + "\n\n" + p2.trim()).trim();
   }
 
@@ -897,33 +887,77 @@ export default function EkadashiStudio() {
     return true;
   }
 
-  async function generate() {
+  /** A new kit for an Ekadashi (the one picked above, or one from the planner). Returns false if it stopped on an error. */
+  async function generate(forEk) {
+    const E = forEk && forEk.en ? forEk : ek;
+    setLoading(true);
     if (story.hi || story.en) await newProject(); // keep the current kit as its own project
-    setLoading(true); setError(null); setResumeFrom(null); setTrackPos(0);
+    if (E !== ek) setEk(E);
+    setError(null); setResumeFrom(null); setTrackPos(0);
     setStory({ hi: "", en: "" }); setCharacters([]); setBoard([]); setYtMeta(null); setBeats([]);
-    setGenEk(ek);
+    setStoryTr({}); setPromo(null);
+    setGenEk(E);
     const wantHi = lang === "hi" || lang === "both";
     const wantEn = lang === "en" || lang === "both";
     try {
       let hi = "", en = "";
-      if (wantEn) { setStatus("Writing the English katha…"); en = await genStory("en"); setStory((s) => ({ ...s, en })); }
-      if (wantHi) { setStatus("कथा लिखी जा रही है…"); hi = await genStory("hi"); setStory((s) => ({ ...s, hi })); }
+      if (wantEn) { setStatus("Writing the English katha…"); en = await genStory("en", E); setStory((s) => ({ ...s, en })); }
+      if (wantHi) { setStatus("कथा लिखी जा रही है…"); hi = await genStory("hi", E); setStory((s) => ({ ...s, hi })); }
       setActiveLang(wantHi ? "hi" : "en");
       const full = (en || hi || "").slice(0, 7000);
       setGenCtx(full.slice(0, 1800));
 
       setStatus("Building the character sheet…");
       let chars = [];
-      try { chars = parseCharacters(await callClaude(SHEET_SYS, sheetPrompt(ek, full))); } catch { chars = []; }
+      try { chars = parseCharacters(await callClaude(SHEET_SYS, sheetPrompt(E, full))); } catch { chars = []; }
       setCharacters(chars);
 
-      const plan = await planScenes(ek, scenes, full);
-      if (planReview && plan.length) return; // the plan shows for checking; scenes are written from it
-      await runBoard(1, scenes, full, chars, { ...liveCfg(), ek }, plan, []);
+      const plan = await planScenes(E, scenes, full);
+      if (planReview && plan.length) return true; // the plan shows for checking; scenes are written from it
+      return await runBoard(1, scenes, full, chars, { ...liveCfg(), ek: E }, plan, []);
     } catch (e) {
       setError(e.message || "Something went wrong.");
+      return false;
     } finally {
       setLoading(false); setStatus("");
+    }
+  }
+
+  // planner: prepare the queued Ekadashis one after another, each as its own project
+  useEffect(() => {
+    if (!loaded || loading || prepRun.current || !prepQueue.length) return;
+    const [en, ...rest] = prepQueue;
+    const e = EKADASHIS.find((x) => x.en === en);
+    prepRun.current = true;
+    setPrepQueue(rest);
+    setPrepNow(en);
+    (async () => {
+      let ok = false;
+      try { ok = e ? await generate(e) : true; }
+      finally {
+        prepRun.current = false;
+        setPrepNow(null);
+        if (!ok) setPrepQueue([]);
+        setPrepTick((t) => t + 1);
+      }
+    })();
+  }, [loaded, loading, prepQueue, prepTick]);
+
+  useEffect(() => {
+    try { const v = JSON.parse(localStorage.getItem("eks_planner") || "null"); if (v && v.lead) setPlanner((p) => ({ ...p, lead: v.lead })); } catch {}
+    ensureBaseFonts();
+  }, []);
+  const setLead = (n) => { setPlanner((p) => ({ ...p, lead: n })); try { localStorage.setItem("eks_planner", JSON.stringify({ lead: n })); } catch {} };
+  useEffect(() => { if (langs.length) ensureFonts(langs); }, [langs.join(",")]);
+
+  /** Switch video tool; keep the video about as long by changing the scene count (before scenes are written). */
+  function chooseTool(id) {
+    const t = toolOf(id);
+    setTool(t.id);
+    if (!t.clips.includes(clip)) {
+      const nc = nearestClip(t, clip);
+      if (!board.length) setScenes(Math.max(2, Math.min(120, Math.round((scenes * clip) / nc))));
+      setClip(nc);
     }
   }
 
@@ -992,7 +1026,11 @@ export default function EkadashiStudio() {
     setBoard((b) => b.map((x, j) => {
       if (j !== i) return x;
       const changed = ["title", "scene", "camera", "audio", "hindi", "english"].some((k) => (draft[k] || "") !== (x[k] || ""));
-      return { ...x, ...draft, status: changed && x.status === "done" ? "redo" : x.status };
+      const lineChanged = (draft.hindi || "") !== (x.hindi || "") || (draft.english || "") !== (x.english || "");
+      const next = { ...x, ...draft, status: changed && x.status === "done" ? "redo" : x.status };
+      if (lineChanged) delete next.tr; // its translations no longer match
+      if ((draft.title || "") !== (x.title || "")) delete next.titleHi;
+      return next;
     }));
   }
 
@@ -1029,8 +1067,10 @@ export default function EkadashiStudio() {
   const removeScene = (i) => setBoard((b) => b.filter((_, j) => j !== i));
 
   const hasStory = story.hi || story.en;
-  const showTabs = story.hi && story.en;
-  const storyText = (activeLang === "hi" ? story.hi : story.en) || story.hi || story.en;
+  const kathaLangs = ["hi", "en"].filter((k) => story[k]).concat(langs.filter((c) => storyTr[c]));
+  const curKatha = kathaLangs.includes(activeLang) ? activeLang : kathaLangs[0] || "hi";
+  const showTabs = kathaLangs.length > 1;
+  const storyText = (curKatha === "hi" || curKatha === "en" ? story[curKatha] : storyTr[curKatha]) || story.hi || story.en;
   const paras = (storyText || "").split(/\n\s*\n/).filter(Boolean);
   const cfg = liveCfg();
   const runtime = board.length * clip;
@@ -1038,6 +1078,15 @@ export default function EkadashiStudio() {
   const repeats = findRepeats(board);
   const repeatCount = repeats.filter(Boolean).length;
   const longCount = board.filter((x) => isTooLong(x, clip)).length;
+  const toolNow = toolOf(tool);
+  const dubLangs = ["hi", "en", ...langsWithLines(board).filter((c) => langs.includes(c))];
+  const dubKey = dubLangs.includes(dubLang) ? dubLang : "hi";
+  const slug = (genEk || ek).en.replace(/\s+/g, "-");
+  const nextEk = (() => { const t = (genEk || ek).date; return sortedEkadashis().find((e) => e.date > t) || null; })();
+  // the open project as it is right now (its last save can be half a second behind)
+  const liveMeta = projectId && hasStory ? { id: projectId, ekEn: (genEk || ek).en, hasStory: true, scenes: board.length, done: board.filter((x) => x.status === "done").length, updatedAt: Date.now() } : null;
+  const plannerProjects = liveMeta ? [...projects.filter((m) => m.id !== projectId), liveMeta] : projects;
+  const settingsLabel = `${DETAIL_META[detail].label} · ${lang === "both" ? "Hindi + English" : lang === "hi" ? "Hindi" : "English"} · ${scenes} scenes of ${clip}s · ${toolNow.name}`;
 
   function fullExport() {
     const P = [];
@@ -1049,9 +1098,15 @@ export default function EkadashiStudio() {
     if (characters.length) P.push(charSheetText(characters), "");
     if (board.length) {
       P.push(`— STORYBOARD · ${board.length} scenes · ${clip}s each · ${fmtTime(runtime)} —`, "");
-      board.forEach((s, i) => { P.push(buildPrompt(s, i + 1, cfg, characters), ""); });
+      P.push(allPromptsText(board, cfg, characters), "");
       P.push("— HINDI DUB SCRIPT —", dubScript(board, clip, "hi"), "");
       P.push("— ENGLISH DUB SCRIPT —", dubScript(board, clip, "en"), "");
+      dubLangs.slice(2).forEach((c) => P.push(`— ${langName(c).toUpperCase()} DUB SCRIPT —`, dubScript(board, clip, c), ""));
+    }
+    langs.filter((c) => storyTr[c]).forEach((c) => P.push(`— Katha (${langName(c)}) —`, storyTr[c], ""));
+    if (characters.length) {
+      P.push("— CHARACTER PICTURE PROMPTS —");
+      characters.forEach((c) => { const r = refPrompts(c, style); P.push(`${c.name} (${refFileName(c)}.png)`, r.single, `3-view sheet: ${r.sheet}`, ""); });
     }
     if (ytMeta) {
       P.push("— YOUTUBE —", "TITLE: " + ytMeta.title, "ALT: " + (ytMeta.titleAlt || ""), "", ytMeta.description || "",
@@ -1062,18 +1117,18 @@ export default function EkadashiStudio() {
   function download() {
     downloadText(`${(genEk || ek).en.replace(/\s+/g, "-")}-Ekadashi-video-kit.txt`, fullExport());
   }
-  const allPrompts = () => board.map((s, i) => buildPrompt(s, i + 1, cfg, characters)).join("\n\n");
+  const allPrompts = () => allPromptsText(board, cfg, characters);
 
   return (
     <div className="eks-app">
-      <style>{CSS + PROJECT_CSS + SCENES_CSS}</style>
+      <style>{CSS + PROJECT_CSS + SCENES_CSS + PLANNER_CSS + LANGS_CSS}</style>
       <div className="glow" aria-hidden="true" />
 
       <header className="masthead">
         <div className="mark" aria-hidden="true"><LotusMark /></div>
         <h1 className="title">Ekadashi Studio</h1>
         <div className="title-hi">एकादशी स्टूडियो</div>
-        <p className="tagline">Story → character sheet → Omni Flash video prompts → final cut → YouTube — one pipeline</p>
+        <p className="tagline">Story → character sheet → video prompts → final cut → YouTube — one pipeline</p>
       </header>
 
       {loaded && (
@@ -1082,9 +1137,20 @@ export default function EkadashiStudio() {
       )}
 
       <nav className="modes" aria-label="Steps">
+        <button className={"mode mode-plan" + (mode === "plan" ? " on" : "")} aria-pressed={mode === "plan"} onClick={() => setMode("plan")}><Calendar size={15} /> Planner</button>
         <button className={"mode" + (mode === "write" ? " on" : "")} aria-pressed={mode === "write"} onClick={() => setMode("write")}><b>1</b> Story &amp; scenes</button>
         <button className={"mode" + (mode === "cut" ? " on" : "")} aria-pressed={mode === "cut"} onClick={() => setMode("cut")}><b>2</b> Final cut &amp; upload</button>
       </nav>
+
+      <div hidden={mode !== "plan"}>
+        <Planner ekadashis={sortedEkadashis()} projects={plannerProjects} today={todayISO()}
+          lead={planner.lead} setLead={setLead} show={planner.show} setShow={(n) => setPlanner((p) => ({ ...p, show: n }))}
+          busy={loading} preparing={prepNow} queue={prepQueue} status={status} settingsLabel={settingsLabel}
+          onPrepare={(e) => setPrepQueue((q) => (q.includes(e.en) ? q : [...q, e.en]))}
+          onPrepareMany={(list) => setPrepQueue((q) => [...q, ...list.map((e) => e.en).filter((en) => !q.includes(en))])}
+          onStop={() => setPrepQueue([])}
+          onOpen={async (id) => { await openProject(id); setMode("write"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+      </div>
 
       <div hidden={mode !== "cut"}>
         <FinalCut
@@ -1094,6 +1160,11 @@ export default function EkadashiStudio() {
           ytMeta={ytMeta}
           promptFor={(n) => (board[n - 1] ? buildPrompt(board[n - 1], n, cfg, characters) : "")}
           characters={characters}
+          nextEk={nextEk}
+          storyText={(story.hi || story.en || "").slice(0, 2500)}
+          promo={promo}
+          onPromo={setPromo}
+          onTitlesHi={(titles) => setBoard((b) => b.map((x, i) => (titles[i] ? { ...x, titleHi: titles[i] } : x)))}
         />
       </div>
 
@@ -1117,10 +1188,17 @@ export default function EkadashiStudio() {
           </div>
         </div>
 
+        <div className="field">
+          <label className="lbl">Video tool</label>
+          <Segmented ariaLabel="Video tool" value={tool} onChange={chooseTool} options={TOOL_LIST.map((t) => ({ v: t.id, l: t.name }))} />
+          <span className="hint">{toolNow.about}</span>
+        </div>
+
         <div className="grid2">
           <div className="field">
             <label className="lbl">Clip length</label>
-            <Segmented ariaLabel="Clip length" value={clip} onChange={setClip} options={[{ v: 10, l: "10s" }, { v: 15, l: "15s" }, { v: 20, l: "20s" }]} />
+            <Segmented ariaLabel="Clip length" value={clip} onChange={setClip} options={toolNow.clips.map((c) => ({ v: c, l: c + "s" }))} />
+            {toolNow.clips.length === 1 && <span className="hint">{toolNow.name} makes {clip}-second clips.</span>}
           </div>
           <div className="field">
             <label className="lbl">Length / scenes</label>
@@ -1131,7 +1209,7 @@ export default function EkadashiStudio() {
               })}
             </div>
             <div className="scene-row">
-              <Stepper value={scenes} min={2} max={60} onChange={setScenes} />
+              <Stepper value={scenes} min={2} max={120} onChange={setScenes} />
               <span className="hint runtime">{scenes} scenes · {fmtTime(scenes * clip)}</span>
             </div>
           </div>
@@ -1140,10 +1218,12 @@ export default function EkadashiStudio() {
         <Collapsible title="Prompt style — reference (editable)" icon={<Clapperboard size={15} />}>
           <p className="cfg-note">Every scene prompt is wrapped with this. Edit once to restyle the whole video.</p>
           <div className="cfg-grid">
-            <div className="cfg-field">
-              <label>Engine label</label>
-              <input value={engine} onChange={(e) => setEngine(e.target.value)} />
-            </div>
+            {tool === "omni" && (
+              <div className="cfg-field">
+                <label>Tool name in the prompt</label>
+                <input value={engine} onChange={(e) => setEngine(e.target.value)} />
+              </div>
+            )}
             <div className="cfg-field">
               <label>Narrator voice</label>
               <input value={narratorVoice} onChange={(e) => setNarratorVoice(e.target.value)} />
@@ -1181,7 +1261,7 @@ export default function EkadashiStudio() {
           <div className="empty">
             <ScrollText size={30} />
             <p className="empty-title">Your complete video kit appears here</p>
-            <p className="empty-body">Pick an Ekadashi and length, then generate. You get the katha, a locked character sheet, numbered scenes in your Omni Flash prompt format, Hindi &amp; English dub scripts, and YouTube metadata — copy-ready.</p>
+            <p className="empty-body">Pick an Ekadashi, your video tool and the length, then generate. You get the katha, a locked character sheet with picture prompts, numbered scene prompts written for your tool, Hindi &amp; English dub scripts, and YouTube metadata — copy-ready. To plan the coming Ekadashis, open the Planner.</p>
           </div>
         )}
 
@@ -1195,11 +1275,12 @@ export default function EkadashiStudio() {
             </div>
             {showTabs && (
               <div className="tabs" role="tablist">
-                <button role="tab" aria-selected={activeLang === "hi"} className={"tab" + (activeLang === "hi" ? " on" : "")} onClick={() => setActiveLang("hi")}>हिन्दी</button>
-                <button role="tab" aria-selected={activeLang === "en"} className={"tab" + (activeLang === "en" ? " on" : "")} onClick={() => setActiveLang("en")}>English</button>
+                {kathaLangs.map((k) => (
+                  <button key={k} role="tab" aria-selected={curKatha === k} className={"tab" + (curKatha === k ? " on" : "")} onClick={() => setActiveLang(k)}>{langNative(k)}</button>
+                ))}
               </div>
             )}
-            <div className={"folio-body" + (activeLang === "hi" ? " deva" : "")}>
+            <div className={"folio-body" + (curKatha !== "en" ? " deva" : "")}>
               {paras.map((p, i) => <p key={i}>{p}</p>)}
             </div>
             <div className="folio-tools">
@@ -1214,13 +1295,27 @@ export default function EkadashiStudio() {
             <div className="section-h"><Users size={18} /><span>Character sheet</span><span className="section-sub">identity locked · all adults</span></div>
             <div className="cast-tools"><CopyBtn small gold text={charSheetText(characters)} label="Copy character sheet" /></div>
             <div className="cast-list">
-              {characters.map((c, i) => (
-                <div className="cast-row" key={i}>
-                  <div className="cast-name">{c.name}</div>
-                  <div className="cast-desc">{c.desc}</div>
-                  {c.voice && <div className="cast-voice"><Mic size={11} /> {c.voice}</div>}
-                </div>
-              ))}
+              {characters.map((c, i) => {
+                const r = refPrompts(c, style);
+                return (
+                  <div className="cast-row" key={i}>
+                    <div className="cast-name">{c.name}</div>
+                    <div className="cast-desc">{c.desc}</div>
+                    {c.voice && <div className="cast-voice"><Mic size={11} /> {c.voice}</div>}
+                    <div className="cast-pics">
+                      <span className="cast-pics-l"><ImagePlus size={12} /> Picture prompt</span>
+                      <CopyBtn small text={r.single} label={`Copy the picture prompt for ${c.name}`} />
+                      <span className="cast-pics-l">3-view sheet</span>
+                      <CopyBtn small text={r.sheet} label={`Copy the 3-view sheet prompt for ${c.name}`} />
+                      <code className="cast-file">{refFileName(c)}.png</code>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="cast-ref">
+              <b>Same faces in every clip:</b> make one picture of each character with any picture maker (Gemini, ChatGPT, Midjourney…) from its picture prompt, and save it with the name shown. {toolNow.refTip} The 3-view sheet helps tools that take several pictures of one character.
+              <CopyBtn gold text={characters.map((c) => { const r = refPrompts(c, style); return `${c.name} — save as ${refFileName(c)}.png\n${r.single}\n\n3-view sheet:\n${r.sheet}`; }).join("\n\n———\n\n")} label="Copy all picture prompts">All picture prompts</CopyBtn>
             </div>
           </section>
         )}
@@ -1271,6 +1366,9 @@ export default function EkadashiStudio() {
             {sbView === "track" ? (
               <Tracker board={board} ekEn={(genEk || ek).en} pos={trackPos} setPos={setTrackPos}
                 promptFor={(i) => buildPrompt(board[i], i + 1, cfg, characters)}
+                negativeFor={(i) => negativeFor(board[i], cfg)}
+                castFor={(i) => castOf(board[i], characters).map((n) => ({ name: n, file: refFileName({ name: n }) }))}
+                tool={toolNow}
                 setSceneStatus={setSceneStatus}
                 renderTools={(i) => <SceneTools key={i} scene={board[i]} n={i + 1} clip={clip} onSave={(d) => saveScene(i, d)} onRewrite={(note) => rewriteScene(i, note)} />}
                 onFinalCut={() => { setMode("cut"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
@@ -1292,8 +1390,14 @@ export default function EkadashiStudio() {
                       <button className="scene-del" aria-label="Remove scene" onClick={() => removeScene(i)}><X size={14} /></button>
                     </div>
                     <div className="prompt">
-                      <div className="prompt-lbl"><span>Video prompt</span><CopyBtn small text={buildPrompt(s, i + 1, cfg, characters)} label="Copy this prompt" /></div>
+                      <div className="prompt-lbl"><span>Video prompt · {toolNow.name}</span><CopyBtn small text={buildPrompt(s, i + 1, cfg, characters)} label="Copy this prompt" /></div>
                       <pre className="prompt-pre">{buildPrompt(s, i + 1, cfg, characters)}</pre>
+                      {negativeFor(s, cfg) && (
+                        <>
+                          <div className="prompt-lbl"><span>Negative prompt</span><CopyBtn small text={negativeFor(s, cfg)} label="Copy this negative prompt" /></div>
+                          <pre className="prompt-pre neg">{negativeFor(s, cfg)}</pre>
+                        </>
+                      )}
                     </div>
                     {s.english && <div className="en-ref"><span>EN</span> {s.english}</div>}
                     <SceneTools scene={s} n={i + 1} clip={clip} onSave={(d) => saveScene(i, d)} onRewrite={(note) => rewriteScene(i, note)} />
@@ -1316,12 +1420,21 @@ export default function EkadashiStudio() {
           <section className="card">
             <div className="section-h"><Mic size={18} /><span>Dub script</span><span className="section-sub">timecoded · ElevenLabs + .srt</span></div>
             <div className="dub-switch">
-              <Segmented ariaLabel="Dub language" value={dubLang} onChange={setDubLang} options={[{ v: "hi", l: "हिन्दी" }, { v: "en", l: "English" }]} />
-              <CopyBtn small gold text={dubScript(board, clip, dubLang)} label="Copy dub script" />
-              <button className="ghost-gold sm" onClick={() => downloadText(`${(genEk || ek).en.replace(/\s+/g, "-")}-${dubLang}.srt`, srt(board, clip, dubLang))}><Download size={13} /> .srt</button>
+              <Segmented ariaLabel="Dub language" value={dubKey} onChange={setDubLang} options={dubLangs.map((c) => ({ v: c, l: langNative(c) }))} />
+              <CopyBtn small gold text={dubScript(board, clip, dubKey)} label="Copy dub script" />
+              <button className="ghost-gold sm" onClick={() => downloadText(`${slug}-${dubKey}.srt`, srt(board, clip, dubKey))}><Download size={13} /> .srt</button>
             </div>
-            <pre className="dub-pre">{dubScript(board, clip, dubLang)}</pre>
+            <pre className={"dub-pre" + (dubKey !== "en" ? " deva" : "")}>{dubScript(board, clip, dubKey)}</pre>
           </section>
+        )}
+
+        {board.length > 0 && (
+          <LanguagesCard board={board} story={story} storyTr={storyTr} langs={langs} clip={clip} ek={genEk || ek} busy={loading}
+            ask={callClaude} onLangs={setLangs}
+            onLines={(code, map) => setBoard((b) => b.map((x, i) => (map[i] ? { ...x, tr: { ...(x.tr || {}), [code]: map[i] } } : x)))}
+            onStory={(code, text) => setStoryTr((t) => ({ ...t, [code]: text }))}
+            dubText={(code) => dubScript(board, clip, code)}
+            onSrt={(code) => downloadText(`${slug}-${code}.srt`, srt(board, clip, code))} />
         )}
 
         {board.length > 0 && (
@@ -1423,7 +1536,7 @@ const CSS = `
   --saffron:#DB5B22; --verm:#C6402C; --plum:#8A5CC0; --plum-soft:#C7AEE8;
   --f-display:'Marcellus', Georgia, 'Times New Roman', serif;
   --f-body:'Mukta', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --f-hi:'Tiro Devanagari Hindi','Noto Sans Devanagari','Mukta', system-ui, serif;
+  --f-hi:'Tiro Devanagari Hindi','Noto Sans Devanagari','Noto Sans Bengali','Noto Sans Gujarati','Noto Sans Gurmukhi','Noto Sans Tamil','Noto Sans Telugu','Noto Sans Kannada','Noto Sans Malayalam','Noto Sans Oriya','Mukta', system-ui, serif;
   position:relative; min-height:100dvh; box-sizing:border-box;
   font-family:var(--f-body); color:#EFE6D2; line-height:1.6;
   background:
@@ -1440,11 +1553,12 @@ const CSS = `
 @keyframes flick{0%,100%{opacity:.75;} 50%{opacity:1;}}
 
 .masthead{max-width:820px; margin:0 auto 22px; text-align:center; position:relative;}
-.modes{max-width:820px; margin:0 auto 18px; display:grid; grid-template-columns:1fr 1fr; gap:6px; background:rgba(21,13,40,.55); padding:5px; border-radius:14px; border:1px solid rgba(230,174,55,.16); position:relative;}
+.modes{max-width:820px; margin:0 auto 18px; display:grid; grid-template-columns:auto 1fr 1fr; gap:6px; background:rgba(21,13,40,.55); padding:5px; border-radius:14px; border:1px solid rgba(230,174,55,.16); position:relative;}
 .mode{min-height:48px; border:none; background:transparent; color:#CFC2A6; border-radius:10px; font-size:14.5px; font-weight:500; display:flex; align-items:center; justify-content:center; gap:9px; padding:6px 8px; transition:background .2s, color .2s;}
 .mode:hover{color:#F1E7CE;}
 .mode b{font-family:var(--f-display); font-weight:400; font-size:12.5px; width:23px; height:23px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; border:1px solid currentColor; flex:none;}
 .mode.on{background:linear-gradient(180deg,#E6AE37,#C98A1B); color:#2A1B08; font-weight:600; box-shadow:0 6px 18px -8px rgba(230,174,55,.7);}
+.mode-plan{padding:6px 16px; gap:7px;}
 .to-cut{width:100%; min-height:52px; border:1px solid rgba(230,174,55,.45); background:rgba(230,174,55,.1); color:var(--gold-soft); border-radius:14px; display:flex; align-items:center; justify-content:center; gap:9px; font-size:15px; font-weight:600; padding:8px 14px; transition:background .18s;}
 .to-cut:hover{background:rgba(230,174,55,.18);}
 .mark{display:flex; justify-content:center; margin-bottom:6px;}
@@ -1584,6 +1698,12 @@ const CSS = `
 .cast-name{font-weight:700; font-size:13.5px; letter-spacing:.6px; color:var(--gold-soft);}
 .cast-desc{font-size:13px; color:#D9CDAF; margin-top:3px; line-height:1.55;}
 .cast-voice{display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--plum-soft); margin-top:6px; background:rgba(138,92,192,.15); border:1px solid rgba(138,92,192,.3); padding:2px 8px; border-radius:20px;}
+.cast-pics{display:flex; align-items:center; flex-wrap:wrap; gap:6px 8px; margin-top:8px; padding-top:8px; border-top:1px dashed rgba(230,174,55,.16);}
+.cast-pics-l{display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:#BFB297;}
+.cast-file{font-family:ui-monospace,'SF Mono',Menlo,monospace; font-size:11.5px; color:var(--gold-soft); background:rgba(230,174,55,.1); padding:1px 6px; border-radius:5px; margin-left:auto;}
+.cast-ref{display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-top:10px; font-size:12.5px; color:#CFC2A6; line-height:1.55; background:rgba(138,92,192,.1); border:1px solid rgba(138,92,192,.3); border-radius:10px; padding:9px 11px;}
+.cast-ref b{color:#E5D4FA;}
+.cast-ref .copybtn{flex:none; white-space:nowrap;}
 
 /* storyboard */
 .storyboard{animation:rise .5s ease both;}
@@ -1616,6 +1736,7 @@ const CSS = `
 .prompt-lbl{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;}
 .prompt-lbl span{font-size:10.5px; letter-spacing:1.6px; text-transform:uppercase; color:var(--gold-2); font-weight:600;}
 .prompt-pre{margin:0; font-size:12px; line-height:1.62; color:#D9CDAF; font-family:ui-monospace,'SF Mono',Menlo,monospace; white-space:pre-wrap; word-break:break-word;}
+.prompt-pre.neg{color:#F0C4B8;}
 .en-ref{margin-top:9px; font-size:12.5px; color:#A99B7E; line-height:1.5;}
 .en-ref span{display:inline-block; font-size:9.5px; font-weight:700; letter-spacing:1px; color:var(--gold-2); background:rgba(230,174,55,.12); padding:1px 6px; border-radius:5px; margin-right:6px; vertical-align:middle;}
 .combined-pre{margin:0; background:rgba(12,7,22,.6); border:1px solid rgba(230,174,55,.18); border-radius:12px; padding:13px 14px; font-size:12px; line-height:1.6; color:#DED2B4; font-family:ui-monospace,'SF Mono',Menlo,monospace; white-space:pre-wrap; word-break:break-word; max-height:560px; overflow-y:auto;}
@@ -1627,6 +1748,7 @@ const CSS = `
 .dub-switch{display:flex; align-items:center; gap:10px; margin:8px 0 12px;}
 .dub-switch .seg{flex:1;}
 .dub-pre{margin:0; background:rgba(12,7,22,.55); border:1px solid rgba(230,174,55,.16); border-radius:10px; padding:12px 13px; font-size:12.5px; line-height:1.7; color:#E3D8BC; font-family:ui-monospace,'SF Mono',Menlo,monospace; white-space:pre-wrap; word-break:break-word; max-height:340px; overflow-y:auto;}
+.dub-pre.deva{font-family:var(--f-hi); font-size:14px;}
 
 /* youtube */
 .ghost-gold{display:inline-flex; align-items:center; gap:8px; background:rgba(230,174,55,.12); border:1px solid rgba(230,174,55,.35); color:var(--gold-soft); font-size:14px; font-weight:500; padding:11px 16px; border-radius:11px; min-height:46px; transition:background .18s;}
@@ -1666,6 +1788,10 @@ const CSS = `
   .cfg-grid{grid-template-columns:1fr;}
   .eks-app{padding:20px 12px 34px;}
   .folio{padding:22px 16px 18px;}
+  .modes{grid-template-columns:1fr 1fr;}
+  .mode-plan{grid-column:1 / -1; min-height:40px;}
+  .cast-ref{flex-direction:column;}
+  .cast-file{margin-left:0;}
 }
 @media (prefers-reduced-motion: reduce){
   .glow, .generate::after, .spin, .folio, .storyboard, .card{animation:none !important;}
