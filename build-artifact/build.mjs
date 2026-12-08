@@ -1,7 +1,8 @@
 // Builds ekadashi.bundle.js (the self-contained page used by the Claude
 // artifact and GitHub Pages) from the same components the Next app uses.
-// The only difference: components/ekadashi-ai.js (server proxy) is
-// swapped for ekadashi-ai.sample.js (asks Claude in the artifact, no key).
+// The differences: components/ekadashi-ai.js (server proxy) is swapped for
+// ekadashi-ai.sample.js (asks Claude in the artifact, no key), and
+// components/ekadashi-cloud.js (hosted services) for a stub that turns them off.
 //
 //   node build-artifact/build.mjs
 import { build } from "esbuild";
@@ -15,6 +16,8 @@ const swapAI = {
   name: "swap-ai",
   setup(b) {
     b.onResolve({ filter: /\/ekadashi-ai(\.js)?$/ }, () => ({ path: path.join(here, "ekadashi-ai.sample.js") }));
+    // no server inside Claude: automatic clips, AI voices and YouTube upload stay off
+    b.onResolve({ filter: /\/ekadashi-cloud(\.js)?$/ }, () => ({ path: path.join(here, "ekadashi-cloud.artifact.js") }));
   },
 };
 

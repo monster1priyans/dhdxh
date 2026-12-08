@@ -29,6 +29,8 @@ import { claudeCanSee, askClaudeJson } from "./ekadashi-ai";
 import { langNative, langName, langsWithLines, ensureFonts } from "./ekadashi-langs";
 import { PROMO_KEYS, promoTemplates, promoPrompt, cleanPromo } from "./ekadashi-promo";
 import ShortMaker from "./EkadashiShorts";
+import { VoiceMaker, YouTubeUpload } from "./EkadashiAuto";
+import { loadClips } from "./ekadashi-media";
 import {
   composeFrame, drawPicture, srcSize, THUMB_STYLES, FONT_HI, FORMATS, audAlpha, blurMark, buildTimeline, clamp, drawCard, drawCover, drawSubtitle, drawThumb, drawVideo, fitText, fmtClock, fmtSec, fmtSrtTime, loadFonts, makeChapters, makeSrt, markBox, once, pad2, r1, roundRect, srcRect, subWindow, visAlpha, wrapLines,
 } from "./ekadashi-render";
@@ -862,7 +864,7 @@ function Thumbnailer({ timeline, ek, mark, apiRef, onSaved, onError }) {
 /* ================================================================== */
 /*  Final Cut                                                          */
 /* ================================================================== */
-export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters = [], nextEk = null, storyText = "", promo = null, onPromo = () => {}, onTitlesHi = () => {} }) {
+export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters = [], nextEk = null, storyText = "", promo = null, onPromo = () => {}, onTitlesHi = () => {}, cloud = { hosted: false }, pid = null, madeTick = 0 }) {
   const [clips, setClips] = useState([]);
   const [s, setS] = useState(DEFAULTS);
   const [loaded, setLoaded] = useState(false);
@@ -931,6 +933,34 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
     if (checkCtl.current) checkCtl.current.abort();
   }, []);
   useEffect(() => { let on = true; claudeCanSee().then((n) => { if (on) setCanSee(n); }); return () => { on = false; }; }, []);
+
+  // clips made automatically (hosted studio) come in by themselves
+  const importedRef = useRef(new Set());
+  useEffect(() => {
+    if (!cloud.hosted || !pid) return;
+    let on = true;
+    (async () => {
+      let list = [];
+      try { list = await loadClips(pid); } catch { return; }
+      const have = new Set(clipsRef.current.map((c) => c.name + "|" + c.size));
+      const fresh = list.filter((m) => m.blob && !importedRef.current.has(m.key + "|" + m.made) && !have.has(m.name + "|" + m.blob.size));
+      if (!on || !fresh.length) return;
+      fresh.forEach((m) => importedRef.current.add(m.key + "|" + m.made));
+      await addFiles(fresh.map((m) => new File([m.blob], m.name, { type: m.blob.type || "video/mp4", lastModified: m.made })));
+    })();
+    return () => { on = false; };
+  }, [pid, madeTick, cloud.hosted]);
+
+  /** An AI voice for one clip (hosted studio). */
+  async function attachVoice(id, file, mute) {
+    const a = await probeAudio(file);
+    if (!a) throw new Error("the voice file couldn't be played");
+    setClips((all) => all.map((c) => {
+      if (c.id !== id) return c;
+      if (c.voice && c.voice.url) URL.revokeObjectURL(c.voice.url);
+      return { ...c, voice: a, ...(mute ? { mute: true } : {}) };
+    }));
+  }
 
   /** Claude looks at a frame of every clip: is it the scene it's placed as, and does anything look wrong? */
   async function runCheck() {
@@ -1674,6 +1704,13 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
                 <button className="fc-btn" onClick={() => narrRef.current.click()}><Upload size={13} /> Choose a voiceover file</button>
               </>
             )}
+            {cloud.hosted && !cloud.voice && <span className="hint">For AI voices, add a GEMINI_API_KEY (or ELEVENLABS_API_KEY) to this site's settings.</span>}
+            {cloud.hosted && cloud.voice && hasText && (
+              <VoiceMaker cloud={cloud} clips={timeline}
+                lineFor={(c, code) => (texts(c.scene).lines || {})[code] || ""}
+                isDialogue={(c) => !!(board[c.scene - 1] && board[c.scene - 1].type === "dialogue")}
+                langs={srtLangs} langLabel={langNative} onVoice={attachVoice} />
+            )}
             <label className="fc-check" htmlFor="fc-duck"><input id="fc-duck" type="checkbox" checked={s.duck} onChange={(e) => set("duck", e.target.checked)} /> Lower music and clip sound while a voice speaks</label>
             {s.duck && <Range id="fc-under" label="Clip sound under a voice" value={s.underVoice} min={0} max={1} step={0.05} onChange={(v) => set("underVoice", v)} fmt={(v) => Math.round(v * 100) + "%"} />}
             <input ref={narrRef} type="file" accept="audio/*" hidden onChange={async (e) => {
@@ -1839,6 +1876,23 @@ export default function FinalCut({ board = [], ek, ytMeta, promptFor, characters
           slug={fileSlug(ek)}
           engine={{ run, start: startRun, stop: stopRun, seek: seekRun, runInfo, fastOk: fastShortOk, mark }} />
       </section>
+
+      {/* 6 — upload to YouTube (hosted studio) */}
+      {cloud.hosted && !cloud.youtube && (
+        <p className="hint fc-setup">Upload to YouTube from here needs <b>GOOGLE_CLIENT_ID</b> and <b>GOOGLE_CLIENT_SECRET</b> in this site's environment settings (see the setup guide).</p>
+      )}
+      {cloud.hosted && cloud.youtube && (
+        <section className="card" aria-labelledby="fc-h6">
+          <div className="section-h" id="fc-h6"><Youtube size={18} /><span>6 · Upload to YouTube</span><span className="section-sub">schedule · thumbnail · subtitles</span></div>
+          <YouTubeUpload cloud={cloud} video={result} ekDate={ek.date}
+            kit={{
+              title: ytTitle, description: fullDesc,
+              tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
+              srts: hasSubs ? srtLangs.map((c) => ({ code: c, name: langName(c), text: makeSrt(tl.parts, c) })).filter((x) => x.text) : [],
+            }}
+            thumb={() => (thumbApi.current ? thumbApi.current.blob() : Promise.resolve(null))} />
+        </section>
+      )}
     </div>
   );
 }
@@ -1989,6 +2043,7 @@ textarea.fc-in{resize:vertical; line-height:1.5;}
 .fc-steps{margin:4px 0 0; padding-left:20px; font-size:13px; color:#CFC2A6; line-height:1.7;}
 .fc-steps b{color:var(--gold-soft); font-weight:600;}
 
+.fc-setup{max-width:100%; margin:0; padding:10px 12px; border:1px dashed rgba(230,174,55,.3); border-radius:12px;}
 /* sharing texts, chapter language */
 .fc-chap-lang{display:flex; align-items:center; gap:8px 10px; flex-wrap:wrap; margin-top:6px;}
 .fc-promo-top{display:flex; align-items:center; gap:8px 12px; flex-wrap:wrap;}

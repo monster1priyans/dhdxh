@@ -8,12 +8,15 @@ import {
 import FinalCut from "./EkadashiFinalCut";
 import { callClaude } from "./ekadashi-ai";
 import { saveFile } from "./ekadashi-save";
-import { PlanEditor, SceneTools, Tracker, SCENES_CSS, maxWordsFor, isTooLong, shortenNote } from "./EkadashiScenes";
+import { PlanEditor, SceneTools, Tracker, SCENES_CSS, maxWordsFor, isTooLong, shortenNote, fileNameFor } from "./EkadashiScenes";
 import { ProjectBar, PROJECT_CSS, local as projLocal, connectCloud, newProjectId } from "./EkadashiProjects";
 import { TOOLS, TOOL_LIST, toolOf, nearestClip, buildPrompt, negativeFor, allPromptsText, castOf, refPrompts, refFileName } from "./ekadashi-tools";
 import { LANG_BY, langNative, langName, lineIn, langsWithLines, ensureFonts, ensureBaseFonts } from "./ekadashi-langs";
 import Planner, { PLANNER_CSS } from "./EkadashiPlanner";
 import LanguagesCard, { LANGS_CSS } from "./EkadashiLanguages";
+import { AutoClips, CharacterPicture, CloudGate, AUTO_CSS } from "./EkadashiAuto";
+import { cloudStatus } from "./ekadashi-cloud";
+import { loadRefs } from "./ekadashi-media";
 
 /* ================================================================== */
 /*  Ekadashi data — 24 of the year + 2 Adhik-maas                      */
@@ -580,6 +583,12 @@ export default function EkadashiStudio() {
   const prepRun = useRef(false);
   const [planner, setPlanner] = useState({ lead: 3, show: 6 });
 
+  // hosted studio only: services with keys on the server (clips, voices, YouTube)
+  const [cloud, setCloud] = useState({ hosted: false });
+  const [refsMap, setRefsMap] = useState({});
+  const [madeTick, setMadeTick] = useState(0);
+  const [ytNote, setYtNote] = useState(null);
+
   /* ---- projects ----------------------------------------------------- */
   const snapshot = () => ({
     ekEn: ek.en, detail, lang, clip, scenes, story, characters, board, ytMeta,
@@ -946,7 +955,47 @@ export default function EkadashiStudio() {
   useEffect(() => {
     try { const v = JSON.parse(localStorage.getItem("eks_planner") || "null"); if (v && v.lead) setPlanner((p) => ({ ...p, lead: v.lead })); } catch {}
     ensureBaseFonts();
+    cloudStatus().then(setCloud);
+    // back from YouTube's sign-in page
+    try {
+      const u = new URL(location.href);
+      const yt = u.searchParams.get("yt");
+      // signed in through a popup: tell the studio that opened it, and close
+      if (yt && window.opener && window.opener !== window) {
+        try { window.opener.postMessage({ eksYt: yt }, location.origin); window.close(); return; } catch {}
+      }
+      if (yt) {
+        const say = { connected: ["ok", "Your YouTube channel is connected. Upload is in step 6 of the final cut."], denied: ["err", "YouTube access wasn't allowed."], expired: ["err", "The YouTube sign-in took too long — try Connect again."], failed: ["err", "Google didn't give upload access — try Connect again."], locked: ["err", "Enter the access code first, then connect YouTube."], "not-set-up": ["err", "YouTube upload isn't set up on this server yet (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)."] }[yt];
+        if (say) setYtNote({ kind: say[0], text: say[1] });
+        u.searchParams.delete("yt");
+        history.replaceState(null, "", u.pathname + (u.search || "") + u.hash);
+      }
+    } catch {}
   }, []);
+  useEffect(() => { if (ytNote) setMode("cut"); }, [ytNote]);
+  useEffect(() => {
+    const h = (e) => {
+      if (e.origin !== location.origin || !e.data || !e.data.eksYt) return;
+      cloudStatus().then(setCloud);
+      if (e.data.eksYt !== "connected") setYtNote({ kind: "err", text: "YouTube wasn't connected — try Connect again." });
+    };
+    window.addEventListener("message", h);
+    return () => window.removeEventListener("message", h);
+  }, []);
+
+  // each character's reference picture (hosted studio)
+  async function reloadRefs() {
+    if (!projectId) return;
+    let list = [];
+    try { list = await loadRefs(projectId); } catch {}
+    setRefsMap((old) => {
+      Object.values(old).forEach((r) => URL.revokeObjectURL(r.url));
+      const m = {};
+      list.forEach((r) => { m[r.name] = { blob: r.blob, url: URL.createObjectURL(r.blob) }; });
+      return m;
+    });
+  }
+  useEffect(() => { if (cloud.hosted && cloud.video) reloadRefs(); }, [projectId, cloud.hosted, !!cloud.video]);
   const setLead = (n) => { setPlanner((p) => ({ ...p, lead: n })); try { localStorage.setItem("eks_planner", JSON.stringify({ lead: n })); } catch {} };
   useEffect(() => { if (langs.length) ensureFonts(langs); }, [langs.join(",")]);
 
@@ -1121,7 +1170,7 @@ export default function EkadashiStudio() {
 
   return (
     <div className="eks-app">
-      <style>{CSS + PROJECT_CSS + SCENES_CSS + PLANNER_CSS + LANGS_CSS}</style>
+      <style>{CSS + PROJECT_CSS + SCENES_CSS + PLANNER_CSS + LANGS_CSS + AUTO_CSS}</style>
       <div className="glow" aria-hidden="true" />
 
       <header className="masthead">
@@ -1135,6 +1184,12 @@ export default function EkadashiStudio() {
         <ProjectBar projects={projects} currentId={projectId} currentName={projectName} sync={sync} busy={loading}
           onOpen={openProject} onNew={newProject} onRename={renameProject} onDelete={deleteProject} />
       )}
+
+      {cloud.locked && <CloudGate onUnlocked={() => cloudStatus().then(setCloud)} />}
+      {cloud.hosted && !cloud.protected && (cloud.video || cloud.voice || cloud.claude) && (
+        <div className="err yt-note" role="alert">Anyone with this link can use this studio's paid keys. Set <b>EKS_ACCESS_CODE</b> in the site's environment settings to ask for a code.</div>
+      )}
+      {ytNote && <div className={(ytNote.kind === "err" ? "err" : "au-done") + " yt-note"} role="status">{ytNote.text} <button className="st-btn" onClick={() => setYtNote(null)} aria-label="Close">✕</button></div>}
 
       <nav className="modes" aria-label="Steps">
         <button className={"mode mode-plan" + (mode === "plan" ? " on" : "")} aria-pressed={mode === "plan"} onClick={() => setMode("plan")}><Calendar size={15} /> Planner</button>
@@ -1165,6 +1220,9 @@ export default function EkadashiStudio() {
           promo={promo}
           onPromo={setPromo}
           onTitlesHi={(titles) => setBoard((b) => b.map((x, i) => (titles[i] ? { ...x, titleHi: titles[i] } : x)))}
+          cloud={cloud}
+          pid={projectId}
+          madeTick={madeTick}
         />
       </div>
 
@@ -1309,6 +1367,9 @@ export default function EkadashiStudio() {
                       <CopyBtn small text={r.sheet} label={`Copy the 3-view sheet prompt for ${c.name}`} />
                       <code className="cast-file">{refFileName(c)}.png</code>
                     </div>
+                    {cloud.hosted && cloud.video && projectId && (
+                      <div className="cast-pics"><CharacterPicture pid={projectId} name={c.name} pic={refsMap[c.name]} onChange={reloadRefs} /><span className="cast-pics-l">sent with the scenes this character is in, when clips are made automatically</span></div>
+                    )}
                   </div>
                 );
               })}
@@ -1363,6 +1424,18 @@ export default function EkadashiStudio() {
               </div>
             )}
 
+            {sbView === "track" && cloud.hosted && !cloud.video && (
+              <p className="hint au-setup">To make every clip automatically, add a <b>GEMINI_API_KEY</b> to this site's environment settings (see the setup guide).</p>
+            )}
+            {sbView === "track" && cloud.hosted && cloud.video && projectId && (
+              <AutoClips key={projectId} cloud={cloud} pid={projectId} board={board} clip={clip} toolId={tool}
+                fileName={(n) => fileNameFor((genEk || ek).en, n)}
+                promptFor={(i) => buildPrompt(board[i], i + 1, cfg, characters)}
+                castFor={(i) => castOf(board[i], characters)}
+                refs={refsMap} setSceneStatus={setSceneStatus}
+                onMade={() => setMadeTick((t) => t + 1)}
+                onOpenCut={() => { setMode("cut"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+            )}
             {sbView === "track" ? (
               <Tracker board={board} ekEn={(genEk || ek).en} pos={trackPos} setPos={setTrackPos}
                 promptFor={(i) => buildPrompt(board[i], i + 1, cfg, characters)}
@@ -1704,6 +1777,8 @@ const CSS = `
 .cast-ref{display:flex; align-items:flex-start; justify-content:space-between; gap:10px; margin-top:10px; font-size:12.5px; color:#CFC2A6; line-height:1.55; background:rgba(138,92,192,.1); border:1px solid rgba(138,92,192,.3); border-radius:10px; padding:9px 11px;}
 .cast-ref b{color:#E5D4FA;}
 .cast-ref .copybtn{flex:none; white-space:nowrap;}
+.yt-note{max-width:820px; margin:0 auto 14px; display:flex; align-items:center; justify-content:space-between; gap:10px;}
+.au-setup{margin:0 0 10px;}
 
 /* storyboard */
 .storyboard{animation:rise .5s ease both;}

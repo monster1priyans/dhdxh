@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { hasAccess, denied } from '../../../server/ekadashi/session';
 
 /*
  * Server-side proxy for the Ekadashi Studio's Claude calls.
@@ -8,12 +9,14 @@ import { NextResponse } from 'next/server';
  * using a key held server-side. This keeps the key out of client bundles
  * and avoids the browser CORS / CSP restrictions on api.anthropic.com.
  *
+ * When EKS_ACCESS_CODE is set, only browsers that entered the code may use it.
+ *
  * Key resolution (first match wins):
  *   1. ANTHROPIC_API_KEY environment variable (recommended)
  *   2. x-anthropic-key request header (bring-your-own-key from the client)
  */
 
-const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
+const ANTHROPIC_URL = process.env.EKS_ANTHROPIC_URL || 'https://api.anthropic.com/v1/messages'; // override only for tests
 const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
 const MAX_TOKENS = Number(process.env.ANTHROPIC_MAX_TOKENS || 1200);
 
@@ -22,6 +25,7 @@ function resolveKey(request) {
 }
 
 export async function POST(request) {
+  if (!hasAccess(request)) return denied(); // EKS_ACCESS_CODE set and this browser hasn't entered it
   let body;
   try {
     body = await request.json();
