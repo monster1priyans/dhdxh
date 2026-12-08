@@ -15,6 +15,14 @@ Your keys live only in the server's environment variables. The browser never
 sees them: it talks to this app's `/api/ekadashi/...` routes, which call Google
 for it.
 
+**No server, only a Gemini key?** If you write in the Claude app and only want
+your Gemini API key for the videos, use the Clip Maker page instead
+(`clip-maker.html` at the root of this repository, served by GitHub Pages at
+`https://monster1priyans.github.io/dhdxh/clip-maker.html`). In the studio:
+Make clips → **Copy the clip list**; paste it on that page, make the clips with
+your key (kept only in that browser, sent only to Google), download them as
+one .zip, and add the .zip in Final Cut. Same model and prices as below.
+
 ## 1. Deploy (Vercel)
 
 1. Import the GitHub repository in Vercel and set **Root Directory = `web-trial`**.

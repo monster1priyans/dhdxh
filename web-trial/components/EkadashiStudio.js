@@ -10,11 +10,11 @@ import { callClaude } from "./ekadashi-ai";
 import { saveFile } from "./ekadashi-save";
 import { PlanEditor, SceneTools, Tracker, SCENES_CSS, maxWordsFor, isTooLong, shortenNote, fileNameFor } from "./EkadashiScenes";
 import { ProjectBar, PROJECT_CSS, local as projLocal, connectCloud, newProjectId } from "./EkadashiProjects";
-import { TOOLS, TOOL_LIST, toolOf, nearestClip, buildPrompt, negativeFor, allPromptsText, castOf, refPrompts, refFileName } from "./ekadashi-tools";
+import { TOOLS, TOOL_LIST, toolOf, nearestClip, buildPrompt, negativeFor, allPromptsText, clipListText, castOf, refPrompts, refFileName } from "./ekadashi-tools";
 import { LANG_BY, langNative, langName, lineIn, langsWithLines, ensureFonts, ensureBaseFonts } from "./ekadashi-langs";
 import Planner, { PLANNER_CSS } from "./EkadashiPlanner";
 import LanguagesCard, { LANGS_CSS } from "./EkadashiLanguages";
-import { AutoClips, CharacterPicture, CloudGate, AUTO_CSS } from "./EkadashiAuto";
+import { AutoClips, CharacterPicture, CloudGate, ClipMakerCard, AUTO_CSS } from "./EkadashiAuto";
 import { cloudStatus } from "./ekadashi-cloud";
 import { loadRefs } from "./ekadashi-media";
 
@@ -584,7 +584,7 @@ export default function EkadashiStudio() {
   const [planner, setPlanner] = useState({ lead: 3, show: 6 });
 
   // hosted studio only: services with keys on the server (clips, voices, YouTube)
-  const [cloud, setCloud] = useState({ hosted: false });
+  const [cloud, setCloud] = useState({ hosted: false, pending: true }); // pending: the server hasn't answered yet
   const [refsMap, setRefsMap] = useState({});
   const [madeTick, setMadeTick] = useState(0);
   const [ytNote, setYtNote] = useState(null);
@@ -1424,6 +1424,11 @@ export default function EkadashiStudio() {
               </div>
             )}
 
+            {sbView === "track" && !cloud.hosted && !cloud.pending && (
+              <ClipMakerCard toolId={tool} clip={clip}
+                listText={() => clipListText(board, cfg, characters, (genEk || ek).en)}
+                onOpenCut={() => { setMode("cut"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+            )}
             {sbView === "track" && cloud.hosted && !cloud.video && (
               <p className="hint au-setup">To make every clip automatically, add a <b>GEMINI_API_KEY</b> to this site's environment settings (see the setup guide).</p>
             )}

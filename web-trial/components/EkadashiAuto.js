@@ -9,7 +9,7 @@
  * - YouTubeUpload: upload the finished video with schedule, thumbnail and subtitles
  */
 import React, { useState, useEffect, useRef } from "react";
-import { Sparkles, Loader2, Film, X, Check, Play, Square, Upload, Youtube, Mic, RefreshCw, AlertTriangle } from "./ekadashi-icons";
+import { Sparkles, Loader2, Film, X, Check, Copy, Play, Square, Upload, Youtube, Mic, RefreshCw, AlertTriangle } from "./ekadashi-icons";
 import { unlock, startClip, checkClip, voiceList, makeVoice, ytConnectUrl, ytToken, ytDisconnect } from "./ekadashi-cloud";
 import { saveClip, loadClips, removeClip, removeClips, voiceKey, saveVoice, loadVoice, saveRef, removeRef, pictureForUpload } from "./ekadashi-media";
 import { uploadVideo, setThumbnail, addCaptions, CATEGORIES } from "./ekadashi-youtube";
@@ -221,6 +221,71 @@ export function AutoClips({ cloud, pid, board, clip, toolId, fileName, promptFor
           )}
           {msg && <p className={msg.kind === "err" ? "err" : "fc-ok"}>{msg.text}</p>}
           <p className="hint">Each clip takes a few minutes. Two are made at a time; you can keep working, and they go straight into Final Cut with the right scene names. To make a clip again, tap its number (or mark it “Redo later”); scenes you marked as made by hand are left alone.</p>
+        </>
+      )}
+    </section>
+  );
+}
+
+/* ================================================================== */
+/*  Clips with your own Gemini key, made on the Clip Maker page        */
+/* ================================================================== */
+// Inside the Claude app the studio can't reach Google, so the clips are made on
+// a plain web page (clip-maker.html in this repo, served by GitHub Pages).
+export const CLIP_MAKER_URL = "https://monster1priyans.github.io/dhdxh/clip-maker.html";
+
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch { return false; }
+}
+
+export function ClipMakerCard({ toolId, clip, listText, onOpenCut }) {
+  const [copied, setCopied] = useState("");
+  const [manual, setManual] = useState("");
+  const timer = useRef(0);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  async function copy(what, text) {
+    const ok = await copyText(text);
+    setManual(ok ? "" : text);
+    setCopied(ok ? what : "");
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(""), 1800);
+  }
+  return (
+    <section className="au-card cm-card" aria-labelledby="cm-h">
+      <div className="au-head" id="cm-h"><Sparkles size={16} /> <b>Make the clips with your Gemini API key</b> <span className="au-sub">Gemini Omni Flash · on the Clip Maker page</span></div>
+      {toolId !== "omni" ? (
+        <p className="hint">The Clip Maker uses Gemini Omni Flash. Set <b>Video tool</b> to Omni Flash above to use it.</p>
+      ) : clip > 15 ? (
+        <p className="hint">Gemini makes clips of up to 15 seconds. Set <b>Clip length</b> to 10 or 15 seconds to use the Clip Maker.</p>
+      ) : (
+        <>
+          <ol className="cm-steps">
+            <li>
+              <button className="st-btn gold" onClick={() => copy("list", listText())}>
+                {copied === "list" ? <Check size={13} /> : <Copy size={13} />} {copied === "list" ? "Copied" : "Copy the clip list"}
+              </button>
+            </li>
+            <li>
+              Open the <a href={CLIP_MAKER_URL} target="_blank" rel="noopener noreferrer">Clip Maker</a> in Chrome
+              {" "}(<button className="cm-link" onClick={() => copy("link", CLIP_MAKER_URL)}>{copied === "link" ? "link copied" : "copy the link"}</button>),
+              paste the list there and make the clips with your key.
+            </li>
+            <li>Download them there as one .zip, then add it in <button className="cm-link" onClick={onOpenCut}>Final Cut</button>.</li>
+          </ol>
+          {manual && (
+            <label className="au-lbl wide">This app didn't allow copying. Select all of this and copy it:
+              <textarea className="au-in cm-manual" readOnly value={manual} onFocus={(e) => e.target.select()} />
+            </label>
+          )}
+          <p className="hint">Claude can't connect to Google from inside the Claude app, so the videos are made on that page. Your key stays in that browser: never paste it here.</p>
         </>
       )}
     </section>
@@ -577,5 +642,9 @@ button.au-chip:disabled{cursor:default;}
 .au-prog{display:flex; flex-direction:column; gap:5px; font-size:12.5px; color:var(--gold-soft);}
 .au-done{font-size:13px; color:#CFEFD8; background:rgba(63,163,91,.1); border:1px solid rgba(127,227,164,.35); border-radius:10px; padding:9px 11px; line-height:1.6;}
 .au-done ul{margin:6px 0 0; padding-left:18px; color:#F3DFB0;}
+.cm-steps{margin:0; padding-left:20px; display:flex; flex-direction:column; gap:7px; font-size:13.5px; color:#E7DABB; line-height:1.55;}
+.cm-steps a{color:var(--gold-soft);}
+.cm-link{background:none; border:none; padding:0; font:inherit; color:var(--gold-soft); text-decoration:underline; text-underline-offset:2px; cursor:pointer;}
+.cm-manual{width:100%; min-height:90px; font-size:12px; resize:vertical;}
 @media (prefers-reduced-motion: reduce){ .au-chip.making{animation:none;} }
 `;

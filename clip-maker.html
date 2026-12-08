@@ -1,0 +1,1218 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ekadashi Clip Maker</title>
+  <meta name="description" content="Make the scene clips for an Ekadashi Studio video with your own Gemini API key." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Marcellus&family=Mukta:wght@400;500;600;700&display=swap" />
+  <!--
+    Ekadashi Clip Maker: Claude writes the scenes in Ekadashi Studio (inside the
+    Claude app, which can't connect to Google), and this page makes the videos
+    with the person's own Gemini API key, straight from the browser.
+
+    No server: the key is kept in this browser's localStorage and is only ever
+    sent to Google (generativelanguage.googleapis.com). Clips are kept in this
+    browser's IndexedDB and handed back as one .zip named so that Final Cut puts
+    each clip in its scene ("Aja-scene-07.mp4").
+
+    Gemini Interactions API, as documented in December 2026:
+      POST /v1beta/interactions  {model, input, response_format:{type:"video",...}, background:true}
+      GET  /v1beta/interactions/{id}  until status is "completed"
+    The video comes back inline as base64 (steps[type=model_output].content[type=video].data).
+    Browsers may only send the content-type and x-goog-api-key headers to Google,
+    so no Api-Revision header is sent (the steps format is the default since June 2026).
+  -->
+  <style>
+    :root {
+      color-scheme: dark;
+      --night-0: #150D28; --night-1: #1E1436; --night-2: #2A1D48;
+      --panel: rgba(40, 27, 68, .72); --panel-brd: rgba(230, 174, 55, .22);
+      --gold: #E6AE37; --gold-2: #C98A1B; --gold-soft: #F1D08A;
+      --text: #EFE6D2; --soft: #CFC2A6; --muted: #A99B7E;
+      --ok: #CFEFD8; --ok-bg: rgba(63, 163, 91, .14); --ok-brd: rgba(127, 227, 164, .4);
+      --bad: #F6C9BC; --bad-bg: rgba(198, 64, 44, .14); --bad-brd: rgba(198, 64, 44, .45);
+      --again: #F6D2BC; --again-bg: rgba(219, 91, 34, .16); --again-brd: rgba(219, 91, 34, .55);
+      --f-display: 'Marcellus', Georgia, 'Times New Roman', serif;
+      --f-body: 'Mukta', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; }
+    body {
+      min-height: 100dvh; font-family: var(--f-body); color: var(--text); line-height: 1.6; font-size: 15px;
+      background:
+        radial-gradient(1100px 520px at 50% -8%, rgba(230, 174, 55, .16), transparent 60%),
+        radial-gradient(800px 600px at 88% 8%, rgba(138, 92, 192, .20), transparent 55%),
+        linear-gradient(180deg, var(--night-1), var(--night-0) 60%, #110A20);
+      background-color: var(--night-0);
+    }
+    main { max-width: 760px; margin: 0 auto; padding: 28px 16px 56px; display: flex; flex-direction: column; gap: 16px; }
+    header { text-align: center; padding: 6px 0 4px; }
+    .kicker { margin: 0; font-family: var(--f-display); font-size: 12.5px; letter-spacing: 1.6px; text-transform: uppercase; color: var(--gold); }
+    h1 { margin: 2px 0 6px; font-family: var(--f-display); font-weight: 400; font-size: clamp(30px, 7vw, 42px); color: var(--gold-soft); letter-spacing: .5px; }
+    .lead { margin: 0 auto; max-width: 560px; color: var(--soft); font-size: 14.5px; }
+    .card { background: var(--panel); border: 1px solid var(--panel-brd); border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    h2 { margin: 0; display: flex; align-items: center; gap: 10px; font-family: var(--f-display); font-weight: 400; font-size: 19px; color: #F6EBD3; }
+    .num { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--gold); color: var(--gold); display: inline-flex; align-items: center; justify-content: center; font-size: 13.5px; }
+    p { margin: 0; }
+    .hint { font-size: 13px; color: var(--muted); }
+    .hint b { color: var(--soft); font-weight: 600; }
+    a { color: var(--gold-soft); }
+    .row { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
+    label.lbl { font-size: 13px; color: var(--soft); }
+    input[type=text], input[type=password], textarea {
+      width: 100%; min-height: 42px; background: rgba(21, 13, 40, .6); border: 1px solid rgba(230, 174, 55, .3); border-radius: 10px;
+      color: #EDE2C8; padding: 8px 11px; font: inherit; font-size: 15px;
+    }
+    textarea { min-height: 120px; resize: vertical; font-size: 13px; line-height: 1.5; }
+    input:focus-visible, textarea:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--gold-soft); outline-offset: 2px; }
+    .grow { flex: 1; min-width: 180px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 6px 14px; border-radius: 10px;
+      border: 1px solid rgba(230, 174, 55, .35); background: rgba(230, 174, 55, .1); color: var(--gold-soft); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer;
+    }
+    .btn:hover:not(:disabled) { background: rgba(230, 174, 55, .2); }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn.gold { background: linear-gradient(180deg, #E6AE37, #C98A1B); color: #2A1B08; border-color: transparent; font-weight: 600; }
+    .btn.gold:hover:not(:disabled) { background: linear-gradient(180deg, #F0BC4C, #D4952A); }
+    .btn.big { min-height: 46px; padding: 8px 18px; font-size: 15px; }
+    .btn.sm { min-height: 34px; padding: 4px 11px; font-size: 13px; }
+    .pill { display: inline-flex; align-items: center; min-height: 26px; padding: 1px 10px; border-radius: 99px; font-size: 12.5px; border: 1px solid rgba(255, 255, 255, .15); color: var(--soft); }
+    .pill.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-brd); }
+    .pill.bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-brd); }
+    .mask { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; color: #F6EBD3; }
+    .note { font-size: 13px; color: var(--soft); }
+    .note.bad { color: var(--bad); }
+    details.adv summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+    details.adv[open] summary { margin-bottom: 8px; }
+    .sum { font-size: 14px; color: var(--soft); }
+    .sum b { color: #F6EBD3; font-weight: 600; }
+    .warn { font-size: 13px; line-height: 1.55; color: #F3DFB0; background: rgba(230, 174, 55, .1); border: 1px solid rgba(230, 174, 55, .35); border-radius: 10px; padding: 9px 11px; }
+    .warn p + p { margin-top: 6px; }
+    .msg { font-size: 13.5px; border-radius: 10px; padding: 9px 12px; }
+    .msg.ok { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok-brd); }
+    .msg.err { color: var(--bad); background: var(--bad-bg); border: 1px solid var(--bad-brd); }
+    .seg { display: inline-grid; grid-template-columns: repeat(3, auto); gap: 4px; align-self: flex-start; background: rgba(21, 13, 40, .55); padding: 4px; border-radius: 12px; border: 1px solid rgba(230, 174, 55, .14); }
+    .seg button { min-height: 38px; border: none; background: transparent; color: var(--soft); font: inherit; font-size: 14px; font-weight: 500; border-radius: 9px; padding: 4px 12px; cursor: pointer; white-space: nowrap; }
+    @media (max-width: 420px) { .seg { display: grid; grid-template-columns: repeat(3, 1fr); align-self: stretch; } .seg button { padding: 4px 4px; } }
+    .seg button small { display: block; font-size: 11px; line-height: 1.1; opacity: .8; font-weight: 400; }
+    .seg button[aria-pressed=true] { background: linear-gradient(180deg, #E6AE37, #C98A1B); color: #2A1B08; font-weight: 600; }
+    .seg button:disabled { cursor: not-allowed; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip {
+      min-width: 36px; height: 32px; padding: 0 6px; border-radius: 8px; border: 1px solid rgba(230, 174, 55, .45); background: rgba(255, 255, 255, .04);
+      color: #EDE2C8; font: inherit; font-size: 13px; font-variant-numeric: tabular-nums; cursor: pointer;
+    }
+    .chip.done { background: rgba(63, 163, 91, .25); border-color: rgba(127, 227, 164, .5); color: #E8F7EC; }
+    .chip.again { background: var(--again-bg); border-color: var(--again-brd); color: var(--again); border-style: dashed; }
+    .chip.making { border-color: var(--gold); color: #FFF3D6; animation: pulse 1.2s ease-in-out infinite; }
+    .chip.failed { background: rgba(198, 64, 44, .22); border-color: var(--bad-brd); color: var(--bad); }
+    .chip.skip { border-color: rgba(255, 255, 255, .1); color: #7E7461; text-decoration: line-through; }
+    .chip.sel { outline: 2px solid var(--gold-soft); outline-offset: 2px; }
+    @keyframes pulse { 50% { background: rgba(230, 174, 55, .22); } }
+    .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
+    .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; border: 1px solid rgba(230, 174, 55, .45); }
+    .legend .l-done::before { background: rgba(63, 163, 91, .4); border-color: rgba(127, 227, 164, .6); }
+    .legend .l-again::before { background: var(--again-bg); border: 1px dashed var(--again-brd); }
+    .legend .l-making::before { border-color: var(--gold); background: rgba(230, 174, 55, .25); }
+    .legend .l-failed::before { background: rgba(198, 64, 44, .3); border-color: var(--bad-brd); }
+    .legend .l-skip::before { border-color: rgba(255, 255, 255, .15); }
+    .stat { font-size: 13.5px; color: var(--soft); }
+    .stat b { color: #F6EBD3; }
+    .fails { font-size: 13px; color: var(--bad); background: rgba(198, 64, 44, .1); border: 1px solid rgba(198, 64, 44, .35); border-radius: 10px; padding: 8px 11px; }
+    .fails ul { margin: 4px 0 0; padding-left: 18px; }
+    .detail { border: 1px solid rgba(230, 174, 55, .3); border-radius: 12px; padding: 12px; background: rgba(21, 13, 40, .45); display: flex; flex-direction: column; gap: 9px; }
+    .d-head { display: flex; align-items: center; gap: 10px; }
+    .d-head b { font-family: var(--f-display); font-weight: 400; font-size: 17px; color: var(--gold-soft); }
+    .d-head .d-sub { font-size: 13px; color: var(--muted); }
+    .d-head .x { margin-left: auto; width: 36px; height: 36px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, .15); background: transparent; color: var(--soft); font-size: 20px; line-height: 1; cursor: pointer; }
+    .d-status { font-size: 13.5px; color: var(--soft); }
+    .d-status.bad { color: var(--bad); }
+    .d-plan { color: var(--muted); }
+    video { width: 100%; max-height: 52vh; border-radius: 10px; background: #000; }
+    pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-word; font-family: var(--f-body); font-size: 13px; line-height: 1.5; color: #E4D8BC; background: rgba(0, 0, 0, .2); border-radius: 8px; padding: 9px 10px; max-height: 320px; overflow: auto; }
+    details.d-prompt summary { cursor: pointer; font-size: 13px; color: var(--muted); }
+    .pics { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+    .pics-list { display: flex; flex-direction: column; gap: 6px; }
+    .pic { display: flex; align-items: center; gap: 10px; }
+    .pic-body { flex: 1; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+    .pic-btns { display: flex; gap: 8px; }
+    .pic img, .pic .pic-empty { width: 44px; height: 44px; border-radius: 9px; object-fit: cover; border: 1px solid rgba(230, 174, 55, .35); flex: none; }
+    .pic .pic-empty { display: inline-flex; align-items: center; justify-content: center; color: var(--muted); font-family: var(--f-display); background: rgba(255, 255, 255, .03); }
+    .pic-name { flex: 1 1 120px; font-size: 14px; color: #F1E6CC; overflow-wrap: anywhere; }
+    .check { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--soft); }
+    .check input { width: 18px; height: 18px; accent-color: var(--gold); }
+    .sets { font-size: 13.5px; color: var(--soft); display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+    .set { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+    .set span { flex: 1; min-width: 160px; }
+    ol.steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--soft); }
+    #sets-box { padding: 0 4px; }
+    footer { text-align: center; font-size: 12.5px; color: var(--muted); padding-top: 6px; }
+    [hidden] { display: none !important; }
+    @media (prefers-reduced-motion: reduce) { .chip.making { animation: none; background: rgba(230, 174, 55, .22); } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="kicker">Ekadashi Studio</p>
+      <h1>Clip Maker</h1>
+      <p class="lead">Claude writes the scenes in Ekadashi Studio. This page makes the videos with your own Gemini API key, then gives them back as one .zip for Final Cut.</p>
+    </header>
+    <noscript><p class="msg err">This page needs JavaScript turned on.</p></noscript>
+
+    <section class="card" id="key-card" aria-labelledby="key-h">
+      <h2 id="key-h"><span class="num" aria-hidden="true">1</span> Your Gemini API key</h2>
+      <div id="key-new" class="row">
+        <label class="lbl" for="key-in" style="width:100%">Paste your Gemini API key</label>
+        <input id="key-in" class="grow" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza…" />
+        <button id="key-save" class="btn gold">Save</button>
+        <button id="key-cancel" class="btn" hidden>Cancel</button>
+      </div>
+      <div id="key-have" class="row" hidden>
+        <span class="mask" id="key-mask"></span>
+        <span class="pill" id="key-state" role="status"></span>
+        <span style="flex:1"></span>
+        <button id="key-check" class="btn sm">Check it</button>
+        <button id="key-change" class="btn sm">Change</button>
+        <button id="key-forget" class="btn sm">Forget it</button>
+      </div>
+      <p class="note" id="key-note" aria-live="polite" hidden></p>
+      <p class="hint">Get a key in <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">Google AI Studio</a> → Get API key. Video has no free tier: each clip is billed to that key's Google Cloud project, and your Google AI plan's credits can't be used. The key is kept in this browser on this device and is only sent to Google. On a shared device, tap <b>Forget it</b> when you're done.</p>
+      <details class="adv">
+        <summary>Video model</summary>
+        <div class="row">
+          <input id="model-in" class="grow" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Video model" />
+          <button id="model-reset" class="btn sm">Use the default</button>
+        </div>
+        <p class="hint" style="margin-top:6px">Leave this as <b>gemini-omni-1.2-flash</b> (Gemini Omni Flash) unless Google renames it. The prices on this page are for that model.</p>
+      </details>
+    </section>
+
+    <section class="card" id="list-card" aria-labelledby="list-h">
+      <h2 id="list-h"><span class="num" aria-hidden="true">2</span> The clip list</h2>
+      <p class="hint">In Ekadashi Studio, open <b>Make clips</b> and tap <b>Copy the clip list</b>, then paste it here.</p>
+      <textarea id="list-in" spellcheck="false" aria-label="Clip list" placeholder="Paste the clip list here"></textarea>
+      <div class="row">
+        <button id="list-paste" class="btn sm">Paste</button>
+        <button id="list-clear" class="btn sm">Clear</button>
+      </div>
+      <p id="list-sum" class="sum" aria-live="polite"></p>
+      <div id="list-warn" class="warn" hidden></div>
+    </section>
+
+    <section class="card" id="make-card" aria-labelledby="make-h" hidden>
+      <h2 id="make-h"><span class="num" aria-hidden="true">3</span> Make the clips</h2>
+      <div class="seg" role="group" aria-label="Clip quality" id="res-seg"></div>
+      <div class="pics" id="pics" hidden>
+        <p class="hint">Character pictures (optional): add a picture of a character to keep their look the same in every clip. Up to two pictures go with each clip, for the characters in that scene.</p>
+        <div class="pics-list" id="pics-list"></div>
+        <label class="check" id="pics-use-row" hidden><input type="checkbox" id="pics-use" /> Send the character pictures</label>
+        <input type="file" id="pic-file" accept="image/png,image/jpeg,image/webp" hidden />
+      </div>
+      <div class="chips" id="chips" role="group" aria-label="Scenes. Tap one to see it."></div>
+      <div class="legend" aria-hidden="true">
+        <span class="l-todo">to make</span><span class="l-done">made</span><span class="l-again">to make again</span><span class="l-making">being made</span><span class="l-failed">didn't work</span><span class="l-skip">won't be made</span>
+      </div>
+      <div class="detail" id="detail" hidden></div>
+      <p class="stat" id="stat" aria-live="polite"></p>
+      <div class="row">
+        <button id="make" class="btn gold big"></button>
+        <button id="stop" class="btn" hidden>Stop after these</button>
+      </div>
+      <div class="fails" id="fails" hidden></div>
+      <p class="msg" id="msg" role="status" hidden></p>
+      <p class="hint" id="make-hint">Tap a scene to watch it, make it again or leave it out. Each clip takes a few minutes; two are made at a time. You can leave this page: clips Google is still making are picked up when you come back.</p>
+    </section>
+
+    <section class="card" id="zip-card" aria-labelledby="zip-h" hidden>
+      <h2 id="zip-h"><span class="num" aria-hidden="true">4</span> Take them to Final Cut</h2>
+      <div class="row"><button id="zip" class="btn gold big"></button></div>
+      <ol class="steps">
+        <li>Download the clips as one .zip (<span id="zip-name"></span>).</li>
+        <li>In Ekadashi Studio, open <b>Final Cut</b> and add that .zip. Each clip goes straight to its scene.</li>
+      </ol>
+    </section>
+
+    <details class="adv" id="sets-box">
+      <summary>Clips kept on this device</summary>
+      <div class="sets" id="sets"></div>
+    </details>
+
+    <footer>Part of Ekadashi Studio. This page has no server: it only talks to Google, with your key.</footer>
+  </main>
+
+  <script>
+  (() => {
+    "use strict";
+
+    /* ---- small helpers ------------------------------------------------ */
+    const $ = (id) => document.getElementById(id);
+    const ls = {
+      get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+      set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+      del(k) { try { localStorage.removeItem(k); } catch {} },
+    };
+    // Test doubles are only honoured when the page itself runs on this computer.
+    const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+    const BASE = (LOCAL && ls.get("ekcm_test_base", "")) || "https://generativelanguage.googleapis.com";
+    const POLL_MS = (LOCAL && ls.get("ekcm_test_poll_ms", 0)) || 8000;
+
+    const DEFAULT_MODEL = "gemini-omni-1.2-flash";
+    // Google's list prices for Gemini Omni Flash video, USD per second (checked December 2026)
+    const PRICES = { "360p": 0.023, "720p": 0.07, "1080p": 0.104 };
+    const RES = [["360p", "360p draft"], ["720p", "720p"], ["1080p", "1080p"]];
+    const MIN_S = 3, MAX_S = 15, WORKERS = 2, MAX_REFS = 2;
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const money = (x) => (x >= 10 ? "$" + Math.round(x) : "$" + x.toFixed(2));
+    const mb = (b) => { const m = b / 1048576; return (m >= 100 ? m.toFixed(0) : m.toFixed(1)) + " MB"; };
+    const plural = (n, one, many) => `${n} ${n === 1 ? one : many || one + "s"}`;
+    const keyOf = (stem, n) => stem + "/" + n;
+    const fileName = (stem, n) => `${stem}-scene-${pad2(n)}.mp4`;
+
+    /** Build an element: h("button", { class: "btn", onclick }, "Text"). Text is always set as text, never as HTML. */
+    function h(tag, props, ...kids) {
+      const el = document.createElement(tag);
+      for (const [k, v] of Object.entries(props || {})) {
+        if (v == null || v === false) continue;
+        if (k === "class") el.className = v;
+        else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+        else if (typeof v !== "string" && k in el) el[k] = v;
+        else el.setAttribute(k, v === true ? "" : String(v));
+      }
+      for (const c of kids.flat()) if (c != null && c !== false) el.append(c instanceof Node ? c : String(c));
+      return el;
+    }
+
+    /** A short hash of a scene's prompt, to notice when a scene was changed in the studio. */
+    function hashOf(str) {
+      let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ ch, 2654435761);
+        h2 = Math.imul(h2 ^ ch, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+    }
+
+    const CRC_TABLE = (() => {
+      const t = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+      return t;
+    })();
+    function crc32(u8) {
+      let c = 0xFFFFFFFF;
+      for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function b64ToBytes(b64) {
+      const s = String(b64).replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      if (typeof Uint8Array.fromBase64 === "function") { try { return Uint8Array.fromBase64(s); } catch {} }
+      const bin = atob(s);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+    function bytesToB64(u8) {
+      let s = "";
+      for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+      return btoa(s);
+    }
+
+    function download(blob, name) {
+      const url = URL.createObjectURL(blob);
+      const a = h("a", { href: url, download: name });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+
+    function timeText(ms) {
+      const d = new Date(ms), now = new Date();
+      const t = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      return d.toDateString() === now.toDateString() ? "at " + t : "on " + d.toLocaleDateString([], { day: "numeric", month: "short" }) + ", " + t;
+    }
+
+    /* ---- storage: clips and pictures stay in this browser ------------- */
+    let dbp = null;
+    function openDb() {
+      if (!dbp) {
+        dbp = new Promise((res, rej) => {
+          let r;
+          try { r = indexedDB.open("ekadashi-clip-maker", 1); } catch (e) { rej(e); return; }
+          r.onupgradeneeded = () => {
+            const d = r.result;
+            if (!d.objectStoreNames.contains("clips")) d.createObjectStore("clips", { keyPath: "key" });
+            if (!d.objectStoreNames.contains("pics")) d.createObjectStore("pics", { keyPath: "name" });
+          };
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error || new Error("this browser won't keep files"));
+        });
+        dbp.catch(() => { dbp = null; });
+      }
+      return dbp;
+    }
+    async function idb(store, mode, fn) {
+      const d = await openDb();
+      return new Promise((res, rej) => {
+        const t = d.transaction(store, mode);
+        let out;
+        const r = fn(t.objectStore(store));
+        if (r) r.onsuccess = () => { out = r.result; };
+        t.oncomplete = () => res(out);
+        t.onerror = () => rej(t.error || new Error("couldn't save"));
+        t.onabort = () => {
+          const e = t.error;
+          rej(e && e.name === "QuotaExceededError"
+            ? new Error("this device is out of room for clips — download the .zip, then remove older clips below")
+            : e || new Error("couldn't save"));
+        };
+      });
+    }
+    const db = {
+      all: (s, range) => idb(s, "readonly", (st) => st.getAll(range)),
+      put: (s, v) => idb(s, "readwrite", (st) => st.put(v)),
+      del: (s, k) => idb(s, "readwrite", (st) => st.delete(k)),
+    };
+    let askedPersist = false;
+    function keepStorage() {
+      if (askedPersist) return;
+      askedPersist = true;
+      try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch {}
+    }
+
+    /* ---- state ---------------------------------------------------------- */
+    const S = {
+      key: ls.get("ekcm_key", "") || "",
+      keyState: null,          // { ok, text, note }
+      editingKey: false,
+      model: ls.get("ekcm_model", "") || DEFAULT_MODEL,
+      res: PRICES[ls.get("ekcm_res", "")] ? ls.get("ekcm_res", "") : "720p",
+      usePics: ls.get("ekcm_use_pics", true) !== false,
+      parsed: null,            // what the pasted text holds
+      list: null,              // the same, when it has scenes
+      clips: new Map(),        // scene number -> saved clip, for the current list
+      pick: {},                // scene number -> { v, hash }: "make it" / "leave it out", where it differs from the default
+      pics: new Map(),         // CHARACTER NAME -> { name, label, blob, at }
+      sel: 0,                  // the scene open below the chips
+      running: false, stop: false, armed: false, armTimer: 0,
+      sync: 0,                 // direct (non-background) requests in flight
+      msg: null,               // { kind: "ok" | "err", text }
+    };
+    const jobs = new Map();      // "stem/n" -> { state: "making" | "failed", error }
+    const following = new Set(); // interaction ids being checked
+
+    /* ---- the clip list ---------------------------------------------------
+       Ekadashi Studio's "Copy the clip list":
+         EKADASHI STUDIO · CLIP LIST
+         Ekadashi: Aja
+         Clip length: 10s
+         === SCENE 1 · 10s ===
+         CAST: MURA, LORD VISHNU
+         SCENE 1 VIDEO PROMPT  (10s · Omni Flash)
+         ...the prompt...
+       Its plain "Copy all scene prompts" text works too (split at each
+       "SCENE n VIDEO PROMPT", or at "=== SCENE n · 10s · Kling ===" for other tools). */
+    const MARK = /^\s*={2,}\s*SCENE\s+(\d{1,3})\b(.*?)={2,}\s*$/i;
+    const OMNI = /^\s*SCENE\s+(\d{1,3})\s+VIDEO\s+PROMPT\b(.*)$/i;
+
+    function parseList(text) {
+      const t = String(text || "").replace(/\r\n?/g, "\n");
+      const lines = t.split("\n");
+      const useMarks = lines.some((l) => MARK.test(l));
+      const re = useMarks ? MARK : OMNI;
+      const first = lines.findIndex((l) => re.test(l));
+      const head = (first < 0 ? lines : lines.slice(0, first)).join("\n");
+      const name = ((head.match(/^\s*Ekadashi:\s*(.+?)\s*$/im) || [])[1] || "").slice(0, 80);
+      const defLen = Number((head.match(/^\s*Clip length:\s*(\d{1,2})\s*s/im) || [])[1] || 0);
+
+      const blocks = [];
+      let cur = null;
+      for (const line of lines) {
+        const m = line.match(re);
+        if (m) { cur = { n: Number(m[1]), head: m[2] || "", lines: useMarks ? [] : [line] }; blocks.push(cur); }
+        else if (cur) cur.lines.push(line);
+      }
+
+      const out = { name, stem: (name || "Ekadashi").replace(/[^\w]+/g, "-"), scenes: [], warnings: [], text: t };
+      const seen = new Set(), dup = [], silent = new Set();
+      let clamped = false;
+      for (const b of blocks) {
+        if (b.n < 1) continue;
+        if (seen.has(b.n)) { if (!dup.includes(b.n)) dup.push(b.n); continue; }
+        let cast = [];
+        const body = [];
+        for (const l of b.lines) {
+          if (!body.length) {
+            if (!l.trim()) continue;
+            const c = !cast.length && l.match(/^\s*CAST:\s*(.*)$/i);
+            if (c) { cast = c[1].split(",").map((x) => x.trim()).filter(Boolean).slice(0, 12); continue; }
+          }
+          body.push(l.replace(/\s+$/, ""));
+        }
+        const prompt = body.join("\n").trim();
+        if (!prompt) continue;
+        seen.add(b.n);
+        const tool = (b.head.match(/\b(Kling|Hailuo)\b/i) || [])[1];
+        if (tool) silent.add(tool[0].toUpperCase() + tool.slice(1).toLowerCase());
+        let secs = Number((b.head.match(/(\d{1,2})\s*s\b/i) || [])[1] || (prompt.match(/VIDEO\s+PROMPT\s*\(\s*(\d{1,2})\s*s/i) || [])[1] || defLen || 10);
+        if (secs > MAX_S) clamped = true;
+        secs = Math.max(MIN_S, Math.min(MAX_S, secs));
+        out.scenes.push({ n: b.n, secs, cast, prompt, hash: hashOf(secs + "|" + prompt) });
+      }
+      out.scenes.sort((a, b) => a.n - b.n);
+
+      if (silent.size) out.warnings.push(`These prompts were written for ${[...silent].join(" and ")}, which makes clips without the voice. For clips that speak the Hindi lines, set Video tool to Omni Flash in the studio and copy the list again.`);
+      if (clamped) out.warnings.push("Gemini makes clips of up to 15 seconds, so longer scenes will be made at 15 seconds and their Hindi lines may sound rushed. For the best result, set Clip length to 10 or 15 seconds in the studio and copy the list again.");
+      if (dup.length) out.warnings.push(`Scene ${dup.join(", ")} is in the list more than once; the first one is used.`);
+      return out;
+    }
+
+    /* ---- Gemini API ------------------------------------------------------ */
+    async function gemini(method, path, body) {
+      const headers = { "x-goog-api-key": S.key };
+      if (body) headers["Content-Type"] = "application/json";
+      let res;
+      try {
+        res = await fetch(BASE + path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
+      } catch {
+        const e = new Error("couldn't reach Google — check the internet connection");
+        e.network = true;
+        throw e;
+      }
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      return { ok: res.ok, status: res.status, data };
+    }
+
+    function errText(r) {
+      const d = r.data;
+      const e = d && (d.error || (Array.isArray(d.errors) && d.errors[0]));
+      const m = (e && (e.message || e.status || e.code)) || (typeof d === "string" && d.trim()) || `Google answered ${r.status}`;
+      return String(m).replace(/\s+/g, " ").slice(0, 400);
+    }
+
+    /** A failed request as an Error; .fatal stops the whole run (wrong key, no billing, rate limit, unknown model). */
+    function apiError(r) {
+      const t = errText(r);
+      const e = new Error(t);
+      e.status = r.status;
+      if (r.status === 401 || (r.status === 400 && /api[ _-]?key/i.test(t))) {
+        e.fatal = true; e.message = "Google didn't accept the key: " + t;
+      } else if (r.status === 403) {
+        e.fatal = true; e.message = "Google refused: " + t;
+      } else if (r.status === 429) {
+        e.fatal = true;
+        e.message = /limit:\s*0\b|free[ _-]?tier|billing/i.test(t)
+          ? "Video needs billing turned on for this key's Google Cloud project (there's no free tier for video). Google said: " + t
+          : "Google's limit was reached — wait a minute, then make the rest. Google said: " + t;
+      } else if (r.status === 404) {
+        e.fatal = true; e.message = `Google can't find the video model "${S.model}". Check it under Video model. Google said: ` + t;
+      }
+      return e;
+    }
+
+    function failureOf(inter) {
+      if (!inter) return "Google sent an empty reply";
+      if (/^(failed|cancelled|canceled|expired)$/i.test(inter.status || "")) {
+        const e = Array.isArray(inter.errors) && inter.errors[0];
+        const m = (e && (e.message || e.code || e.status)) || (inter.error && (inter.error.message || inter.error.code)) || "";
+        return m ? "Google stopped it: " + m : `Google stopped it (${inter.status})`;
+      }
+      return null;
+    }
+
+    /** The video in a finished interaction, wherever the reply puts it (the last one wins). */
+    function findVideo(inter) {
+      let found = null;
+      const walk = (o, depth) => {
+        if (!o || typeof o !== "object" || depth > 8) return;
+        if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+        const mime = o.mime_type || o.mimeType || "";
+        if ((o.type === "video" || /^video\//.test(mime)) && (o.data || o.uri)) found = o;
+        for (const k of Object.keys(o)) if (k !== "data" && o[k] && typeof o[k] === "object") walk(o[k], depth + 1);
+      };
+      walk(inter, 0);
+      return found;
+    }
+
+    /* ---- making clips -------------------------------------------------- */
+    const savedJobs = () => ls.get("ekcm_jobs", {}) || {};
+    function rememberJob(stem, n, rec) {
+      const m = savedJobs();
+      if (rec) m[keyOf(stem, n)] = rec; else delete m[keyOf(stem, n)];
+      ls.set("ekcm_jobs", m);
+    }
+    function setJob(stem, n, v) {
+      if (v) jobs.set(keyOf(stem, n), v); else jobs.delete(keyOf(stem, n));
+      if (S.list && S.list.stem === stem) render();
+    }
+    const jobOf = (n) => (S.list ? jobs.get(keyOf(S.list.stem, n)) : null);
+    const isMaking = (n) => { const j = jobOf(n); return !!j && j.state === "making"; };
+
+    function defaultWill(sc) { const c = S.clips.get(sc.n); return !c || c.hash !== sc.hash; }
+    function willMake(sc) {
+      if (isMaking(sc.n)) return false;
+      const p = S.pick[sc.n];
+      return p && p.hash === sc.hash ? p.v : defaultWill(sc);
+    }
+    function setPick(sc, v) {
+      if (v === defaultWill(sc)) delete S.pick[sc.n]; else S.pick[sc.n] = { v, hash: sc.hash };
+      ls.set("ekcm_pick_" + S.list.stem, S.pick);
+    }
+    function clearPick(stem, n) {
+      const m = S.list && S.list.stem === stem ? S.pick : ls.get("ekcm_pick_" + stem, {}) || {};
+      if (!m[n]) return;
+      delete m[n];
+      ls.set("ekcm_pick_" + stem, m);
+    }
+
+    async function saveClip(stem, n, info, bytes, mime) {
+      const blob = new Blob([bytes], { type: /^video\//.test(mime || "") ? mime : "video/mp4" });
+      const rec = { key: keyOf(stem, n), stem, n, blob, hash: info.hash, secs: info.secs, res: info.res, made: Date.now(), crc: crc32(bytes), size: blob.size };
+      await db.put("clips", rec);
+      keepStorage();
+      clearPick(stem, n);
+      if (S.list && S.list.stem === stem) S.clips.set(n, rec);
+      setJob(stem, n, null);
+      renderSets();
+    }
+
+    async function takeVideo(stem, n, info, inter) {
+      const v = findVideo(inter);
+      if (!v) {
+        setJob(stem, n, { state: "failed", error: "Google's reply had no video — a safety filter may have stopped it. Try again, or change the scene a little in the studio." });
+        return;
+      }
+      let bytes, mime = v.mime_type || v.mimeType || "video/mp4";
+      if (v.data) {
+        bytes = b64ToBytes(v.data);
+      } else {
+        const u = new URL(v.uri, BASE);
+        const own = u.origin === new URL(BASE).origin; // the key only ever goes to Google's API host
+        const r = await fetch(u.href, own ? { headers: { "x-goog-api-key": S.key } } : {});
+        if (!r.ok) throw new Error(`couldn't download the clip from Google (${r.status})`);
+        bytes = new Uint8Array(await r.arrayBuffer());
+        mime = r.headers.get("content-type") || mime;
+      }
+      await saveClip(stem, n, info, bytes, mime);
+    }
+
+    /** Check a job Google is making until it's done. Checking costs nothing. */
+    async function follow(stem, n, id, info) {
+      if (following.has(id)) return;
+      following.add(id);
+      setJob(stem, n, { state: "making" });
+      try {
+        for (let t = 0; t < 240; t++) {
+          await sleep(t === 0 ? Math.min(POLL_MS, 4000) : POLL_MS);
+          let r;
+          try { r = await gemini("GET", "/v1beta/interactions/" + encodeURIComponent(id)); }
+          catch { continue; } // offline for a moment: ask again
+          if (r.status === 404) {
+            rememberJob(stem, n, null);
+            setJob(stem, n, { state: "failed", error: "Google no longer has this clip. Make it again." });
+            return;
+          }
+          if (!r.ok) {
+            if (r.status === 400 || r.status === 401 || r.status === 403) {
+              setJob(stem, n, { state: "failed", error: errText(r) + " (Google still has the clip: fix the key, then reload this page.)" });
+              return;
+            }
+            continue; // busy (429, 5xx): ask again later
+          }
+          const inter = r.data || {};
+          const why = failureOf(inter);
+          if (why) { rememberJob(stem, n, null); setJob(stem, n, { state: "failed", error: why }); return; }
+          if (inter.status === "completed" || (!inter.status && findVideo(inter))) {
+            await takeVideo(stem, n, info, inter);
+            rememberJob(stem, n, null);
+            return;
+          }
+        }
+        setJob(stem, n, { state: "failed", error: "Google is still making this clip after 30 minutes. Reload this page later to pick it up." });
+      } finally {
+        following.delete(id);
+      }
+    }
+
+    const refCache = new Map();
+    async function pictureForUpload(blob, max = 1024) {
+      const bmp = await createImageBitmap(blob);
+      const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(bmp.width * k));
+      c.height = Math.max(1, Math.round(bmp.height * k));
+      const g = c.getContext("2d");
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(bmp, 0, 0, c.width, c.height);
+      const out = await new Promise((r) => c.toBlob(r, "image/jpeg", 0.86));
+      return { mime: "image/jpeg", data: bytesToB64(new Uint8Array(await out.arrayBuffer())) };
+    }
+    async function refsFor(sc) {
+      const out = [];
+      if (!S.usePics) return out;
+      for (const nm of sc.cast) {
+        if (out.length >= MAX_REFS) break;
+        const p = S.pics.get(nm.toUpperCase());
+        if (!p) continue;
+        const ck = p.name + ":" + p.at;
+        if (!refCache.has(ck)) { try { refCache.set(ck, await pictureForUpload(p.blob)); } catch { continue; } }
+        out.push(refCache.get(ck));
+      }
+      return out;
+    }
+
+    async function makeOne(L, sc, res) {
+      const stem = L.stem, n = sc.n;
+      const info = { hash: sc.hash, secs: sc.secs, res };
+      setJob(stem, n, { state: "making" });
+      const refs = await refsFor(sc);
+      const body = {
+        model: S.model,
+        input: refs.length
+          ? [...refs.map((r) => ({ type: "image", data: r.data, mime_type: r.mime })), { type: "text", text: sc.prompt }]
+          : sc.prompt,
+        response_format: { type: "video", aspect_ratio: "16:9", duration: sc.secs + "s", resolution: res },
+        background: true,
+      };
+      let r = await gemini("POST", "/v1beta/interactions", body);
+      if (!r.ok && r.status === 400 && /background/i.test(errText(r))) {
+        delete body.background; // this model only makes clips directly: wait for it here
+        S.sync++;
+        $("make-hint").textContent = "Each clip takes a few minutes; two are made at a time. Keep this page open until they're done.";
+        try { r = await gemini("POST", "/v1beta/interactions", body); } finally { S.sync--; }
+      }
+      if (!r.ok) throw apiError(r);
+      const inter = r.data || {};
+      const why = failureOf(inter);
+      if (why) { setJob(stem, n, { state: "failed", error: why }); return; }
+      if (inter.status === "completed" || (!inter.id && findVideo(inter))) return takeVideo(stem, n, info, inter);
+      if (!inter.id) throw new Error("Google's reply had no job id");
+      rememberJob(stem, n, { id: inter.id, ...info, at: Date.now() });
+      return follow(stem, n, inter.id, info);
+    }
+
+    let wake = null;
+    async function wakeOn() {
+      try { if (!wake && "wakeLock" in navigator) { wake = await navigator.wakeLock.request("screen"); wake.addEventListener("release", () => { wake = null; }); } } catch {}
+    }
+    function wakeOff() { try { if (wake) wake.release(); } catch {} wake = null; }
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.running) wakeOn(); });
+    window.addEventListener("beforeunload", (e) => { if (S.sync > 0) { e.preventDefault(); e.returnValue = ""; } });
+
+    async function run() {
+      const L = S.list;
+      if (!L || S.running) return;
+      if (!S.key) {
+        S.msg = { kind: "err", text: "Add your Gemini API key first (step 1)." };
+        render();
+        $("key-in").focus();
+        return;
+      }
+      const list = L.scenes.filter(willMake);
+      if (!list.length) return;
+      if (!S.armed) {
+        S.armed = true;
+        clearTimeout(S.armTimer);
+        S.armTimer = setTimeout(() => { S.armed = false; render(); }, 6000);
+        render();
+        return;
+      }
+      S.armed = false;
+      clearTimeout(S.armTimer);
+      S.running = true; S.stop = false; S.msg = null;
+      const res = S.res;
+      wakeOn();
+      render();
+      let i = 0, fatal = null;
+      const worker = async () => {
+        while (i < list.length && !S.stop && !fatal) {
+          const sc = list[i++];
+          try { await makeOne(L, sc, res); }
+          catch (e) {
+            setJob(L.stem, sc.n, { state: "failed", error: e.message });
+            if (e.fatal) fatal = e.message;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: WORKERS }, worker));
+      S.running = false;
+      wakeOff();
+      const failed = list.filter((sc) => { const j = jobs.get(keyOf(L.stem, sc.n)); return j && j.state === "failed"; }).length;
+      const made = list.filter((sc) => { const c = S.list === L && S.clips.get(sc.n); return c && c.hash === sc.hash; }).length;
+      S.msg = fatal ? { kind: "err", text: fatal }
+        : S.stop ? { kind: "ok", text: "Stopped. Clips Google had already started will still arrive." }
+        : failed ? { kind: "err", text: `${plural(made, "clip")} made; ${failed} didn't work (see below). Tap Make to try ${failed === 1 ? "it" : "them"} again.` }
+        : { kind: "ok", text: `Done: ${plural(made, "clip")} made. Download the clips as one .zip below (step 4).` };
+      render();
+    }
+
+    /* ---- the zip for Final Cut (stored, not compressed: videos don't shrink) ---- */
+    function dosTime(ms) {
+      const d = new Date(ms);
+      return {
+        time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+        date: ((Math.max(1980, d.getFullYear()) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
+      };
+    }
+    function makeZip(entries) {
+      const enc = new TextEncoder();
+      const parts = [], central = [];
+      let offset = 0;
+      for (const e of entries) {
+        const name = enc.encode(e.name);
+        const { time, date } = dosTime(e.mtime);
+        const size = e.blob.size;
+        const extra = new DataView(new ArrayBuffer(9)); // exact modified time (Unix), which Final Cut reads
+        extra.setUint16(0, 0x5455, true); extra.setUint16(2, 5, true); extra.setUint8(4, 1); extra.setUint32(5, Math.floor(e.mtime / 1000), true);
+        const lh = new DataView(new ArrayBuffer(30));
+        lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 10, true); lh.setUint16(6, 0x0800, true); lh.setUint16(8, 0, true);
+        lh.setUint16(10, time, true); lh.setUint16(12, date, true); lh.setUint32(14, e.crc, true);
+        lh.setUint32(18, size, true); lh.setUint32(22, size, true); lh.setUint16(26, name.length, true); lh.setUint16(28, 9, true);
+        parts.push(lh, name, extra, e.blob);
+        const ch = new DataView(new ArrayBuffer(46));
+        ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 10, true); ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
+        ch.setUint16(12, time, true); ch.setUint16(14, date, true); ch.setUint32(16, e.crc, true);
+        ch.setUint32(20, size, true); ch.setUint32(24, size, true); ch.setUint16(28, name.length, true); ch.setUint16(30, 9, true);
+        ch.setUint32(42, offset, true);
+        central.push(ch, name, extra);
+        offset += 30 + name.length + 9 + size;
+        if (offset > 0xFFFFFFF0) throw new Error("that's more than 4 GB — download the clips one at a time instead");
+      }
+      const cdSize = central.reduce((s, p) => s + p.byteLength, 0);
+      const end = new DataView(new ArrayBuffer(22));
+      end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+      end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
+      return new Blob([...parts, ...central, end], { type: "application/zip" });
+    }
+
+    async function downloadAll() {
+      const L = S.list;
+      if (!L) return;
+      const btn = $("zip");
+      btn.disabled = true;
+      btn.textContent = "Packing…";
+      try {
+        const entries = [];
+        for (const sc of L.scenes) {
+          const c = S.clips.get(sc.n);
+          if (!c) continue;
+          const crc = c.crc != null ? c.crc : crc32(new Uint8Array(await c.blob.arrayBuffer()));
+          entries.push({ name: fileName(L.stem, sc.n), blob: c.blob, crc, mtime: c.made || Date.now() });
+        }
+        download(makeZip(entries), `${L.stem}-clips.zip`);
+      } catch (e) {
+        S.msg = { kind: "err", text: "Couldn't make the .zip: " + e.message };
+      }
+      btn.disabled = false;
+      render();
+    }
+
+    /* ---- character pictures ------------------------------------------- */
+    let picFor = "";
+    function castNames(L) {
+      const m = new Map();
+      for (const sc of L.scenes) for (const nm of sc.cast) if (!m.has(nm.toUpperCase())) m.set(nm.toUpperCase(), nm);
+      return [...m.values()];
+    }
+    $("pic-file").addEventListener("change", async (e) => {
+      const f = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!f || !picFor) return;
+      if (!/^image\/(png|jpeg|webp)$/.test(f.type)) { S.msg = { kind: "err", text: "Choose a .jpg, .png or .webp picture." }; render(); return; }
+      if (f.size > 25 * 1048576) { S.msg = { kind: "err", text: "That picture is too big (over 25 MB)." }; render(); return; }
+      const rec = { name: picFor.toUpperCase(), label: picFor, blob: f, at: Date.now() };
+      try { await db.put("pics", rec); S.pics.set(rec.name, rec); keepStorage(); }
+      catch (err) { S.msg = { kind: "err", text: "Couldn't keep the picture: " + err.message }; }
+      render();
+    });
+    async function removePic(nm) {
+      try { await db.del("pics", nm.toUpperCase()); } catch {}
+      S.pics.delete(nm.toUpperCase());
+      render();
+    }
+
+    /* ---- clips kept on this device ------------------------------------ */
+    let setsArmed = "";
+    async function renderSets() {
+      const box = $("sets");
+      if (!$("sets-box").open) return;
+      let all = [];
+      try { all = await db.all("clips"); } catch {}
+      const groups = new Map();
+      for (const c of all) {
+        const g = groups.get(c.stem) || { n: 0, size: 0 };
+        g.n++; g.size += c.size || 0;
+        groups.set(c.stem, g);
+      }
+      if (!groups.size) { box.replaceChildren(h("p", { class: "hint" }, "No clips are kept here.")); return; }
+      box.replaceChildren(...[...groups.entries()].map(([stem, g]) => h("div", { class: "set" },
+        h("span", null, `${stem.replace(/-/g, " ")}: ${plural(g.n, "clip")}, ${mb(g.size)}${S.list && S.list.stem === stem ? " (this list)" : ""}`),
+        h("button", {
+          class: "btn sm",
+          onclick: async () => {
+            if (setsArmed !== stem) { setsArmed = stem; renderSets(); setTimeout(() => { if (setsArmed === stem) { setsArmed = ""; renderSets(); } }, 5000); return; }
+            setsArmed = "";
+            const keys = all.filter((c) => c.stem === stem).map((c) => c.key);
+            for (const k of keys) { try { await db.del("clips", k); } catch {} }
+            if (S.list && S.list.stem === stem) S.clips = new Map();
+            render();
+            renderSets();
+          },
+        }, setsArmed === stem ? "Tap again to remove" : "Remove"),
+      )));
+    }
+    $("sets-box").addEventListener("toggle", renderSets);
+
+    /* ---- drawing the page ---------------------------------------------- */
+    const WORDS = { todo: "to make", done: "made", again: "to make again", making: "being made", failed: "didn't work", skip: "won't be made" };
+    function chipState(sc) {
+      const j = jobOf(sc.n);
+      if (j && j.state === "making") return "making";
+      if (j && j.state === "failed") return "failed";
+      const c = S.clips.get(sc.n), will = willMake(sc);
+      if (c) return will ? "again" : "done";
+      return will ? "todo" : "skip";
+    }
+
+    function renderKey() {
+      const has = !!S.key && !S.editingKey;
+      $("key-new").hidden = has;
+      $("key-have").hidden = !has;
+      $("key-cancel").hidden = !S.key;
+      if (has) {
+        $("key-mask").textContent = S.key.length > 12 ? S.key.slice(0, 4) + "…" + S.key.slice(-4) : "••••";
+        const st = $("key-state");
+        st.className = "pill" + (S.keyState && S.keyState.ok === true ? " ok" : S.keyState && S.keyState.ok === false ? " bad" : "");
+        st.textContent = S.keyState ? S.keyState.text : "Saved in this browser";
+      }
+      const note = $("key-note");
+      note.hidden = !(S.keyState && S.keyState.note);
+      note.className = "note" + (S.keyState && S.keyState.ok === false ? " bad" : "");
+      note.textContent = (S.keyState && S.keyState.note) || "";
+    }
+
+    function renderListInfo() {
+      const P = S.parsed, sum = $("list-sum"), warn = $("list-warn");
+      const busy = S.running;
+      $("list-in").disabled = busy;
+      $("list-paste").disabled = busy;
+      $("list-clear").disabled = busy;
+      if (!P || !P.text.trim()) { sum.textContent = ""; warn.hidden = true; return; }
+      if (!P.scenes.length) {
+        sum.textContent = "No scenes found. Paste the list copied from Ekadashi Studio (Make clips → Copy the clip list).";
+        warn.hidden = true;
+        return;
+      }
+      const lens = [...new Set(P.scenes.map((s) => s.secs))];
+      const title = P.name ? (/ekadashi$/i.test(P.name) ? P.name : P.name + " Ekadashi") : "Your Ekadashi";
+      sum.replaceChildren(h("b", null, title), ` · ${plural(P.scenes.length, "scene")} · ${lens.length === 1 ? lens[0] + " seconds each" : Math.min(...lens) + "–" + Math.max(...lens) + " seconds"} · files named ${fileName(P.stem, P.scenes[0].n)}…`);
+      warn.hidden = !P.warnings.length;
+      warn.replaceChildren(...P.warnings.map((w) => h("p", null, w)));
+    }
+
+    function renderRes() {
+      const seg = $("res-seg");
+      seg.replaceChildren(...RES.map(([v, l]) => h("button", {
+        "aria-pressed": String(S.res === v), disabled: S.running,
+        onclick: () => { S.res = v; ls.set("ekcm_res", v); S.armed = false; render(); },
+      }, l, h("small", null, "$" + PRICES[v] + " a second"))));
+    }
+
+    let picsSig = "", picUrls = [];
+    function renderPics(L) {
+      const names = castNames(L), box = $("pics");
+      box.hidden = !names.length;
+      const any = names.some((nm) => S.pics.has(nm.toUpperCase()));
+      $("pics-use-row").hidden = !any;
+      $("pics-use").checked = S.usePics;
+      $("pics-use").disabled = S.running;
+      const sig = names.join("|") + "#" + names.map((nm) => (S.pics.get(nm.toUpperCase()) || {}).at || 0).join(",") + "#" + S.running;
+      if (sig === picsSig) return;
+      picsSig = sig;
+      picUrls.forEach((u) => URL.revokeObjectURL(u));
+      picUrls = [];
+      $("pics-list").replaceChildren(...names.map((nm) => {
+        const p = S.pics.get(nm.toUpperCase());
+        let img;
+        if (p) { const u = URL.createObjectURL(p.blob); picUrls.push(u); img = h("img", { src: u, alt: "Picture of " + nm }); }
+        else img = h("span", { class: "pic-empty", "aria-hidden": "true" }, nm.slice(0, 1));
+        return h("div", { class: "pic" }, img,
+          h("div", { class: "pic-body" },
+            h("span", { class: "pic-name" }, nm),
+            h("div", { class: "pic-btns" },
+              h("button", { class: "btn sm", disabled: S.running, onclick: () => { picFor = nm; $("pic-file").click(); } }, p ? "Change" : "Add picture"),
+              p ? h("button", { class: "btn sm", disabled: S.running, "aria-label": "Remove the picture of " + nm, onclick: () => removePic(nm) }, "Remove") : null)));
+      }));
+    }
+
+    function renderChips(L) {
+      const box = $("chips");
+      const a = document.activeElement;
+      const focusN = a && box.contains(a) ? a.getAttribute("data-n") : null;
+      box.replaceChildren(...L.scenes.map((sc) => {
+        const st = chipState(sc), j = jobOf(sc.n);
+        return h("button", {
+          class: "chip " + st + (S.sel === sc.n ? " sel" : ""),
+          "data-n": String(sc.n),
+          "aria-label": `Scene ${sc.n}: ${WORDS[st]}`,
+          "aria-expanded": String(S.sel === sc.n),
+          "aria-controls": "detail",
+          title: j && j.error ? j.error : WORDS[st],
+          onclick: () => { S.sel = S.sel === sc.n ? 0 : sc.n; render(); },
+        }, String(sc.n));
+      }));
+      if (focusN) { const el = box.querySelector(`[data-n="${focusN}"]`); if (el) el.focus(); }
+    }
+
+    let detailSig = "", detailUrl = null;
+    function renderDetail(L) {
+      const box = $("detail");
+      const sc = L && L.scenes.find((x) => x.n === S.sel);
+      if (!sc) {
+        if (detailUrl) { URL.revokeObjectURL(detailUrl); detailUrl = null; }
+        box.hidden = true; box.replaceChildren(); detailSig = "";
+        return;
+      }
+      const c = S.clips.get(sc.n), j = jobOf(sc.n), will = willMake(sc);
+      const sig = [L.stem, sc.n, sc.hash, c ? c.made : 0, j ? j.state + ":" + (j.error || "") : "", will, S.running].join("|");
+      if (sig === detailSig) return;
+      detailSig = sig;
+      if (detailUrl) { URL.revokeObjectURL(detailUrl); detailUrl = null; }
+      const current = !!c && c.hash === sc.hash;
+      const making = !!j && j.state === "making";
+      const status = making ? "Being made at Google…"
+        : j && j.state === "failed" ? "Didn't work: " + j.error
+        : c ? (current ? `Made ${timeText(c.made)} · ${c.res} · ${mb(c.size)}.` : `Made ${timeText(c.made)} from an earlier version of this scene.`)
+        : "Not made yet.";
+      const plan = making ? "" : will ? (c ? " It will be made again when you tap Make." : " It will be made when you tap Make.") : c ? "" : " It's left out: it won't be made.";
+      let video = null;
+      if (c) { detailUrl = URL.createObjectURL(c.blob); video = h("video", { src: detailUrl, controls: true, playsinline: true, preload: "metadata" }); }
+      const toggle = making ? null : h("button", {
+        class: "btn sm", disabled: S.running,
+        onclick: () => { setPick(sc, !willMake(sc)); S.armed = false; render(); },
+      }, c ? (will ? (current ? "Keep this one" : "Keep the earlier one") : "Make it again") : (will ? "Leave it out" : "Make it"));
+      box.replaceChildren(
+        h("div", { class: "d-head" },
+          h("b", null, "Scene " + sc.n),
+          h("span", { class: "d-sub" }, sc.secs + " seconds"),
+          h("button", { class: "x", "aria-label": "Close scene " + sc.n, onclick: () => { S.sel = 0; render(); } }, "×")),
+        h("p", { class: "d-status" + (j && j.state === "failed" ? " bad" : "") }, status, plan ? h("span", { class: "d-plan" }, plan) : null),
+        video,
+        h("div", { class: "row" },
+          c ? h("button", { class: "btn sm", onclick: () => download(c.blob, fileName(L.stem, sc.n)) }, "Download") : null,
+          toggle),
+        sc.cast.length ? h("p", { class: "hint" }, "In this scene: " + sc.cast.join(", ")) : null,
+        h("details", { class: "d-prompt" }, h("summary", null, "Prompt"), h("pre", null, sc.prompt)),
+      );
+      box.hidden = false;
+    }
+
+    function renderMake() {
+      const L = S.list, card = $("make-card");
+      card.hidden = !L;
+      if (!L) { renderDetail(null); return; }
+      renderRes();
+      renderPics(L);
+      renderChips(L);
+      renderDetail(L);
+
+      let made = 0, making = 0, failed = 0;
+      for (const sc of L.scenes) {
+        if (S.clips.has(sc.n)) made++;
+        const j = jobOf(sc.n);
+        if (j && j.state === "making") making++;
+        if (j && j.state === "failed") failed++;
+      }
+      const todo = L.scenes.filter(willMake);
+      const secs = todo.reduce((s, sc) => s + sc.secs, 0);
+      const cost = secs * PRICES[S.res];
+      const parts = [h("b", null, String(made)), ` of ${L.scenes.length} made`];
+      if (making) parts.push(` · ${making} being made`);
+      if (failed) parts.push(` · ${failed} didn't work`);
+      if (todo.length && !S.running) parts.push(` · ${todo.length} to make: ${secs} seconds of video, about `, h("b", null, money(cost)), ` at Google's ${S.res} price`);
+      $("stat").replaceChildren(...parts);
+
+      const btn = $("make");
+      btn.hidden = S.running;
+      $("stop").hidden = !S.running;
+      $("stop").disabled = S.stop;
+      $("stop").textContent = S.stop ? "Stopping after these…" : "Stop after these";
+      if (!S.running) {
+        btn.disabled = !todo.length || !S.key;
+        btn.textContent = !S.key ? "Add your API key first (step 1)"
+          : !todo.length ? (making ? "Clips are being made…" : "All clips are made")
+          : S.armed ? `Tap again to start — about ${money(cost)} on your Google account`
+          : `Make ${plural(todo.length, "clip")}`;
+      }
+
+      const fails = L.scenes.map((sc) => [sc.n, jobOf(sc.n)]).filter(([, j]) => j && j.state === "failed");
+      const fb = $("fails");
+      fb.hidden = !fails.length || S.running;
+      fb.replaceChildren(h("b", null, "Didn't work:"), h("ul", null, ...fails.slice(0, 4).map(([n, j]) => h("li", null, `Scene ${n}: ${j.error}`)), fails.length > 4 ? h("li", null, `and ${fails.length - 4} more (tap a red scene to see why)`) : null));
+
+      const msg = $("msg");
+      msg.hidden = !S.msg;
+      msg.className = "msg " + (S.msg ? S.msg.kind : "");
+      msg.textContent = S.msg ? S.msg.text : "";
+    }
+
+    function renderZip() {
+      const L = S.list;
+      const made = L ? L.scenes.filter((sc) => S.clips.has(sc.n)) : [];
+      $("zip-card").hidden = !made.length;
+      if (!made.length) return;
+      const size = made.reduce((s, sc) => s + (S.clips.get(sc.n).size || 0), 0);
+      const btn = $("zip");
+      if (!btn.disabled) btn.textContent = `Download all ${plural(made.length, "clip")} (.zip, ${mb(size)})`;
+      $("zip-name").textContent = `${L.stem}-clips.zip`;
+    }
+
+    function render() {
+      renderKey();
+      renderListInfo();
+      renderMake();
+      renderZip();
+    }
+
+    /* ---- the key -------------------------------------------------------- */
+    async function checkKey() {
+      if (!S.key) return;
+      S.keyState = { text: "Checking…" };
+      render();
+      const model = S.model.replace(/^models\//, "");
+      let r;
+      try { r = await gemini("GET", "/v1beta/models/" + encodeURIComponent(model)); }
+      catch (e) { S.keyState = { ok: false, text: "Couldn't check", note: "Couldn't reach Google: check the internet connection." }; render(); return; }
+      if (r.ok) S.keyState = { ok: true, text: "Works", note: `Google accepted the key, and it can use ${model}.` };
+      else if (r.status === 404) S.keyState = { ok: false, text: "Model not found", note: `The key works, but Google can't find the video model "${model}" for it. Google said: ${errText(r)}` };
+      else S.keyState = { ok: false, text: "Not accepted", note: "Google didn't accept this key. Google said: " + errText(r) };
+      render();
+    }
+
+    $("key-save").addEventListener("click", async () => {
+      const v = $("key-in").value.trim();
+      if (v.length < 20 || /\s/.test(v)) {
+        S.keyState = { ok: false, text: "", note: "That doesn't look like a Gemini API key. Copy it again from Google AI Studio." };
+        renderKey();
+        return;
+      }
+      S.key = v;
+      ls.set("ekcm_key", v);
+      $("key-in").value = "";
+      S.editingKey = false;
+      S.msg = null;
+      await checkKey();
+      resumeJobs();
+    });
+    $("key-in").addEventListener("keydown", (e) => { if (e.key === "Enter") $("key-save").click(); });
+    $("key-cancel").addEventListener("click", () => { S.editingKey = false; $("key-in").value = ""; render(); });
+    $("key-check").addEventListener("click", checkKey);
+    $("key-change").addEventListener("click", () => { S.editingKey = true; S.keyState = null; render(); $("key-in").focus(); });
+    $("key-forget").addEventListener("click", () => {
+      S.key = ""; S.keyState = { text: "", note: "The key was removed from this browser." }; S.editingKey = false;
+      ls.del("ekcm_key");
+      render();
+    });
+
+    function setModel(v) {
+      S.model = (v || "").trim().replace(/^models\//, "") || DEFAULT_MODEL;
+      if (S.model === DEFAULT_MODEL) ls.del("ekcm_model"); else ls.set("ekcm_model", S.model);
+      $("model-in").value = S.model;
+      S.keyState = null;
+      render();
+    }
+    $("model-in").addEventListener("change", (e) => setModel(e.target.value));
+    $("model-reset").addEventListener("click", () => setModel(DEFAULT_MODEL));
+
+    /* ---- the list ------------------------------------------------------- */
+    let listSeq = 0;
+    async function setListText(text) {
+      const my = ++listSeq;
+      ls.set("ekcm_list", text);
+      const P = parseList(text);
+      const L = P.scenes.length ? P : null;
+      const sameStem = S.list && L && S.list.stem === L.stem;
+      S.parsed = P;
+      S.armed = false;
+      if (!sameStem) {
+        const clips = new Map();
+        let pick = {};
+        S.msg = null;
+        if (L) {
+          pick = ls.get("ekcm_pick_" + L.stem, {}) || {};
+          try {
+            const range = IDBKeyRange.bound(L.stem + "/", L.stem + "/￿");
+            for (const c of await db.all("clips", range)) clips.set(c.n, c);
+          } catch (e) {
+            S.msg = { kind: "err", text: "This browser won't keep the clips (" + (e && e.message ? e.message : "storage is off") + "). Use Chrome in a normal window, not a private one." };
+          }
+        }
+        if (my !== listSeq) return; // a newer paste arrived meanwhile
+        S.clips = clips;
+        S.pick = pick;
+        S.sel = 0;
+      }
+      S.list = L;
+      if (S.sel && !(L && L.scenes.some((x) => x.n === S.sel))) S.sel = 0;
+      render();
+    }
+
+    let typing = 0;
+    $("list-in").addEventListener("input", () => {
+      clearTimeout(typing);
+      typing = setTimeout(() => setListText($("list-in").value), 250);
+    });
+    $("list-paste").addEventListener("click", async () => {
+      try {
+        const t = await navigator.clipboard.readText();
+        if (t && t.trim()) { $("list-in").value = t; setListText(t); return; }
+      } catch {}
+      $("list-in").focus();
+      S.msg = null;
+      $("list-sum").textContent = "Press and hold in the box above, then choose Paste.";
+    });
+    $("list-clear").addEventListener("click", () => { $("list-in").value = ""; setListText(""); $("list-in").focus(); });
+
+    $("make").addEventListener("click", run);
+    $("stop").addEventListener("click", () => { S.stop = true; render(); });
+    $("zip").addEventListener("click", downloadAll);
+    $("pics-use").addEventListener("change", (e) => { S.usePics = e.target.checked; ls.set("ekcm_use_pics", S.usePics); render(); });
+
+    /** Pick up clips Google was still making when the page was closed. */
+    function resumeJobs() {
+      if (!S.key) return;
+      const m = savedJobs();
+      for (const [k, rec] of Object.entries(m)) {
+        const i = k.lastIndexOf("/");
+        const stem = k.slice(0, i), n = Number(k.slice(i + 1));
+        if (!rec || !rec.id || !(n > 0)) { rememberJob(stem, n, null); continue; }
+        follow(stem, n, rec.id, { hash: rec.hash, secs: rec.secs, res: rec.res })
+          .catch((e) => setJob(stem, n, { state: "failed", error: e.message }));
+      }
+    }
+
+    async function start() {
+      $("model-in").value = S.model;
+      const text = ls.get("ekcm_list", "") || "";
+      $("list-in").value = text;
+      try { for (const p of await db.all("pics")) S.pics.set(p.name, p); } catch {}
+      await setListText(text);
+      resumeJobs();
+    }
+    start();
+  })();
+  </script>
+</body>
+</html>

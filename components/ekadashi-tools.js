@@ -183,6 +183,28 @@ export function allPromptsText(board, cfg, sheet) {
   }).join("\n\n");
 }
 
+/**
+ * The clip list for the Clip Maker page (clip-maker.html), which makes the clips
+ * with the person's own Gemini API key: each scene's prompt with its number,
+ * length and the characters in it (for their reference pictures). The page names
+ * the clips "<Ekadashi>-scene-NN.mp4", the same names the tracker uses.
+ */
+export function clipListText(board, cfg, sheet, ekEn) {
+  const name = ekEn || "Ekadashi";
+  const head = [
+    "EKADASHI STUDIO · CLIP LIST",
+    `Ekadashi: ${name}`,
+    `Clip length: ${cfg.clip}s`,
+    `Scenes: ${board.length}`,
+    `Files: ${name.replace(/[^\w]+/g, "-")}-scene-NN.mp4`,
+  ].join("\n");
+  const blocks = board.map((s, i) => {
+    const cast = castOf(s, sheet);
+    return [`=== SCENE ${i + 1} · ${cfg.clip}s ===`, cast.length ? `CAST: ${cast.join(", ")}` : "", buildPrompt(s, i + 1, cfg, sheet)].filter(Boolean).join("\n");
+  });
+  return [head, ...blocks].join("\n\n") + "\n";
+}
+
 /* ---- characters ------------------------------------------------------------ */
 /** Names from the character sheet that appear in a scene. */
 export function castOf(s, sheet) {
